@@ -5,6 +5,8 @@ Try a payment against a Go service and two independent WireMock instances.
 Use synthetic data only. Payments live in memory for the life of one server.
 The service has no dependency on StepPort.
 
+See [versioned builds and rollback](release.md) for image checks.
+
 <a id="run"></a>
 ## Run locally
 

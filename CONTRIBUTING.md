@@ -21,10 +21,12 @@ meaning before checking the translation box in the PR.
 
 ## Local checks
 
-From the repository root with Git, Go 1.26, Python 3.12 and a current
+From the repository root with Git, the latest Go 1.26 patch, Python 3.12 and a current
 `origin/main`, stage new files and run the checks below. The smoke test
 requires Docker Compose v2 with `--wait`. Use the [run guide](docs/en/index.md)
 to try a payment or run the service with external dependencies.
+The [versioned build](docs/en/release.md) checks committed files only.
+Repeat it on the final candidate commit.
 
 ```sh
 gofmt -l cmd internal
@@ -32,6 +34,7 @@ go vet ./...
 go build ./...
 go test -race -cover ./...
 python3 scripts/smoke.py
+python3 -B scripts/build_image.py v0.1.0 --revision "$(git rev-parse HEAD)"
 python3 -B -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/check_docs.py --base origin/main
 ```

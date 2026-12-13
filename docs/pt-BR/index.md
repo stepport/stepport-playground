@@ -5,6 +5,8 @@ Teste um pagamento com um serviço Go e duas instâncias independentes do WireMo
 Use apenas dados sintéticos. Os pagamentos ficam na memória durante a execução
 de cada servidor. O serviço não depende do StepPort.
 
+Veja como [verificar imagens versionadas e restaurar uma versão anterior](release.md).
+
 <a id="run"></a>
 ## Execute localmente
 
