@@ -1,0 +1,54 @@
+package payments
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+)
+
+// Build a fresh request for each dependency. Only the correlation ID is propagated.
+func (s *service) call(ctx context.Context, method, target, trace string, input *request, result any) (int, error) {
+	var body io.Reader
+	if input != nil {
+		data, err := json.Marshal(input)
+		if err != nil {
+			return 0, err
+		}
+		body = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, body)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set(correlation, trace)
+	if input != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := s.client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return res.StatusCode, errors.New("unexpected dependency status")
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
+	if err != nil {
+		return res.StatusCode, err
+	}
+	if len(data) > maxBody {
+		return res.StatusCode, errors.New("dependency response too large")
+	}
+	return res.StatusCode, json.Unmarshal(data, result)
+}
+
+func dependencyError(w http.ResponseWriter, name string, err error) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		fail(w, http.StatusGatewayTimeout, name+"_TIMEOUT")
+		return
+	}
+	fail(w, http.StatusBadGateway, "INVALID_"+name+"_RESPONSE")
+}

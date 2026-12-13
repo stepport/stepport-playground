@@ -1,0 +1,5 @@
+*
+!cmd/
+!internal/
+!go.mod
+**/*_test.go
