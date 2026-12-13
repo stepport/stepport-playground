@@ -1,5 +1,6 @@
 """Build and exercise a disposable Compose project without touching a running stack."""
 
+import argparse
 import json
 import os
 import subprocess
@@ -11,25 +12,47 @@ from urllib.request import ProxyHandler, Request, build_opener
 CUSTOMER = "11111111-1111-4111-8111-111111111111"
 
 
-def run():
+def run(*, directory=None, image=None, expected_id=None):
     project = "payments-" + uuid.uuid4().hex
     env = dict(os.environ, PLAYGROUND_PORT="0", CUSTOMER_PORT="0", BANK_PORT="0",
                NOTIFICATION_PORT="0", BANK_TIMEOUT="500ms", PLAYGROUND_TOKEN="smoke-example")
 
+    files = ["-f", "compose.yaml", "-f", "compose.notifications.yaml"]
+    override = None
+    if image is not None:
+        if not image:
+            raise ValueError("expected a local Playground image")
+        if expected_id is None:
+            expected_id = subprocess.check_output(
+                ["docker", "image", "inspect", "--format", "{{.Id}}", "--", image], text=True,
+            ).strip()
+        # Only the Playground is supplied locally. The mocks retain their pinned digests.
+        files.extend(["-f", "-"])
+        override = json.dumps({"services": {"playground": {"image": image, "pull_policy": "never"}}})
+
     def compose(*args, capture=False):
         return subprocess.run(
-            ["docker", "compose", "-f", "compose.yaml", "-f", "compose.notifications.yaml",
-             "-p", project, *args],
-            env=env, stdout=subprocess.PIPE if capture else None, text=True, check=True
+            ["docker", "compose", *files, "-p", project, *args],
+            cwd=directory, env=env, input=override, stdout=subprocess.PIPE if capture else None,
+            text=True, check=True,
         ).stdout
 
     try:
-        compose("up", "--build", "--wait", "--wait-timeout", "90")
+        compose("up", "--no-build" if image else "--build", "--wait", "--wait-timeout", "90")
+        if image:
+            container = compose("ps", "-q", "playground", capture=True).strip()
+            running = subprocess.check_output(
+                ["docker", "container", "inspect", "--format", "{{.Image}}", container], text=True,
+            ).strip()
+            if running != expected_id:
+                raise ValueError("Compose started a different Playground image")
         urls = {name: "http://" + compose("port", name, "8080", capture=True).strip()
                 for name in ("playground", "customer", "bank", "notification")}
         verify(urls, env["PLAYGROUND_TOKEN"])
     finally:
-        compose("down", "--volumes", "--rmi", "local")
+        # The caller owns a supplied image and removes it after any export.
+        cleanup = [] if image else ["--rmi", "local"]
+        compose("down", "--volumes", *cleanup)
 
 
 def verify(urls, token):
@@ -127,4 +150,6 @@ def verify(urls, token):
 
 
 if __name__ == "__main__":
-    run()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", help="test an existing local Playground image by tag or digest")
+    run(image=parser.parse_args().image)
