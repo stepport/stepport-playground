@@ -29,7 +29,7 @@ func upstream(t *testing.T, handle http.HandlerFunc) string {
 
 func newAPI(t *testing.T, customer, bank string) http.Handler {
 	t.Helper()
-	api, err := payments.New(customer, bank, "test-token")
+	api, err := payments.New(payments.Config{CustomerURL: customer, BankURL: bank, Token: "test-token"})
 	if err != nil {
 		t.Fatal(err)
 	}

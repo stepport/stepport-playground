@@ -1,0 +1,5 @@
+{
+  "priority": 10,
+  "request": {"method": "GET", "urlPath": "/customers/22222222-2222-4222-8222-222222222222"},
+  "response": {"status": 503}
+}

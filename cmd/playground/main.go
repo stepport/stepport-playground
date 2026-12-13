@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/stepport/stepport-playground/internal/payments"
@@ -27,7 +30,7 @@ func main() {
 		return
 	}
 
-	handler, err := payments.New(os.Getenv("CUSTOMER_URL"), os.Getenv("BANK_URL"), os.Getenv("PLAYGROUND_TOKEN"))
+	handler, err := newHandler()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -39,8 +42,44 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 	}
 	log.Printf("Listening on %s", addr)
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err = serve(ctx, &server)
+	stop()
+	handler.Close()
+	if err != nil {
 		log.Fatal(err)
+	}
+}
+
+func newHandler() (*payments.Handler, error) {
+	cfg := payments.Config{
+		CustomerURL:     os.Getenv("CUSTOMER_URL"),
+		BankURL:         os.Getenv("BANK_URL"),
+		NotificationURL: os.Getenv("NOTIFICATION_URL"),
+		Token:           os.Getenv("PLAYGROUND_TOKEN"),
+	}
+	if raw := os.Getenv("BANK_TIMEOUT"); raw != "" {
+		timeout, err := time.ParseDuration(raw)
+		// Leave room in the 10 s write deadline for reading the body,
+		// two 500 ms customer calls and writing the error response.
+		if err != nil || timeout <= 0 || timeout > 3*time.Second {
+			return nil, errors.New("BANK_TIMEOUT must be a positive duration up to 3s")
+		}
+		cfg.BankTimeout = timeout
+	}
+	return payments.New(cfg)
+}
+
+func serve(ctx context.Context, server *http.Server) error {
+	finished := make(chan error, 1)
+	go func() { finished <- server.ListenAndServe() }()
+	select {
+	case err := <-finished:
+		return err
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return server.Shutdown(shutdown)
 	}
 }
 

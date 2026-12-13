@@ -17,37 +17,60 @@ import (
 
 const correlation = "X-Correlation-ID"
 const maxBody = 64 << 10
+const defaultTimeout = 500 * time.Millisecond
 
-type service struct {
-	payments    store
-	customerURL string
-	bankURL     string
-	token       string
-	client      *http.Client
+// Config sets dependency URLs and caller credentials. A zero BankTimeout uses 500 ms.
+type Config struct {
+	CustomerURL, BankURL, NotificationURL string
+	Token                                 string
+	BankTimeout                           time.Duration
 }
 
-// New returns a handler with an empty payment store and no shared test state.
-func New(customerURL, bankURL, token string) (http.Handler, error) {
-	if token == "" || strings.ContainsAny(token, " \t\r\n") {
+// Handler serves payments and owns their state and notification workers.
+type Handler struct {
+	mux                  *http.ServeMux
+	payments             store
+	customerURL, bankURL string
+	token                string
+	bankTimeout          time.Duration
+	notifications        notifier
+}
+
+// New creates an isolated payment store. Call Close to stop pending notifications.
+func New(cfg Config) (*Handler, error) {
+	if cfg.Token == "" || strings.ContainsAny(cfg.Token, " \t\r\n") {
 		return nil, errors.New("PLAYGROUND_TOKEN must be a nonempty token without whitespace")
 	}
-	for _, raw := range []string{customerURL, bankURL} {
+	if cfg.BankTimeout < 0 {
+		return nil, errors.New("BANK_TIMEOUT cannot be negative")
+	}
+	if cfg.BankTimeout == 0 {
+		cfg.BankTimeout = defaultTimeout
+	}
+	for name, raw := range map[string]string{
+		"CUSTOMER_URL": cfg.CustomerURL, "BANK_URL": cfg.BankURL, "NOTIFICATION_URL": cfg.NotificationURL,
+	} {
+		if name == "NOTIFICATION_URL" && raw == "" {
+			continue
+		}
 		u, err := url.Parse(raw)
 		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
-			u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-			return nil, errors.New("CUSTOMER_URL and BANK_URL must be HTTP base URLs without credentials, query or fragment")
+			u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(raw, "#") {
+			return nil, errors.New(name + " must be an HTTP base URL without credentials, query or fragment")
 		}
 	}
-	s := &service{
-		customerURL: strings.TrimRight(customerURL, "/"),
-		bankURL:     strings.TrimRight(bankURL, "/"),
-		token:       token,
-		client: &http.Client{
-			Timeout:       500 * time.Millisecond,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-	}
 	mux := http.NewServeMux()
+	s := &Handler{
+		mux:         mux,
+		customerURL: strings.TrimRight(cfg.CustomerURL, "/"),
+		bankURL:     strings.TrimRight(cfg.BankURL, "/"),
+		bankTimeout: cfg.BankTimeout,
+		token:       cfg.Token,
+	}
+	if cfg.NotificationURL != "" {
+		s.notifications.url = strings.TrimRight(cfg.NotificationURL, "/") + "/notifications"
+		s.notifications.ctx, s.notifications.cancel = context.WithCancel(context.Background())
+	}
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		respond(w, http.StatusOK, map[string]string{"status": "UP"})
 	})
@@ -58,10 +81,14 @@ func New(customerURL, bankURL, token string) (http.Handler, error) {
 	mux.HandleFunc("DELETE /payments/{id}", s.protect(s.remove))
 	mux.HandleFunc("POST /payments/{id}/refund", s.protect(s.refund))
 	registerTestRoutes(mux, s)
-	return mux, nil
+	return s, nil
 }
 
-func (s *service) protect(next http.HandlerFunc) http.HandlerFunc {
+func (s *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Handler) protect(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Values("Authorization")
 		if len(auth) != 1 || subtle.ConstantTimeCompare([]byte(auth[0]), []byte("Bearer "+s.token)) != 1 {
@@ -79,7 +106,7 @@ func (s *service) protect(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *service) get(w http.ResponseWriter, r *http.Request) {
+func (s *Handler) get(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.payments.lookup(r.PathValue("id"))
 	if !ok {
 		fail(w, http.StatusNotFound, "PAYMENT_NOT_FOUND")
@@ -104,7 +131,7 @@ func decodeRequest(w http.ResponseWriter, r *http.Request, target any) bool {
 	return true
 }
 
-func (s *service) create(w http.ResponseWriter, r *http.Request) {
+func (s *Handler) create(w http.ResponseWriter, r *http.Request) {
 	var input request
 	if !decodeRequest(w, r, &input) {
 		return
@@ -165,11 +192,18 @@ func (c creation) write(w http.ResponseWriter) {
 }
 
 // Once the bank is contacted even a timeout may represent a charge.
-func (s *service) authorize(ctx context.Context, trace string, input request) (result creation, bankCalled bool) {
+func (s *Handler) authorize(ctx context.Context, trace string, input request) (result creation, bankCalled bool) {
 	var customer struct {
 		ID string `json:"id"`
 	}
-	status, err := s.call(ctx, http.MethodGet, s.customerURL+"/customers/"+input.CustomerID, trace, nil, &customer)
+	lookup := s.customerURL + "/customers/" + input.CustomerID
+	status, err := call(ctx, http.MethodGet, lookup, trace, defaultTimeout, nil, &customer)
+	if status == http.StatusServiceUnavailable {
+		status, err = call(ctx, http.MethodGet, lookup, trace, defaultTimeout, nil, &customer)
+		if status == http.StatusServiceUnavailable {
+			return creation{status: http.StatusServiceUnavailable, code: "CUSTOMER_UNAVAILABLE"}, false
+		}
+	}
 	if status == http.StatusNotFound {
 		return creation{status: http.StatusUnprocessableEntity, code: "CUSTOMER_NOT_FOUND"}, false
 	}
@@ -180,11 +214,15 @@ func (s *service) authorize(ctx context.Context, trace string, input request) (r
 	var bank struct {
 		Decision string `json:"decision"`
 	}
-	_, err = s.call(ctx, http.MethodPost, s.bankURL+"/authorizations", trace, &input, &bank)
+	_, err = call(ctx, http.MethodPost, s.bankURL+"/authorizations", trace, s.bankTimeout, &input, &bank)
 	if err != nil || (bank.Decision != "AUTHORIZED" && bank.Decision != "DECLINED") {
 		return dependencyError("BANK", err), true
 	}
-	return creation{payment: s.payments.record(input, bank.Decision)}, true
+	p := s.payments.record(input, bank.Decision)
+	if p.Status == "AUTHORIZED" {
+		s.notifications.dispatch(p.ID, trace)
+	}
+	return creation{payment: p}, true
 }
 
 func fail(w http.ResponseWriter, status int, code string) {

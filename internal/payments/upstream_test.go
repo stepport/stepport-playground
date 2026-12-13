@@ -9,13 +9,14 @@ import (
 )
 
 func TestInvalidConfiguration(t *testing.T) {
-	for _, cfg := range [][3]string{
-		{"", "http://bank", "test"},
-		{"http://customer", "file:///tmp/bank", "test"},
-		{"http://customer", "http://bank", ""},
-		{"http://example:invalid-secret@customer", "http://bank", "test"},
+	for _, cfg := range []payments.Config{
+		{BankURL: "http://bank", Token: "test"},
+		{CustomerURL: "http://customer", BankURL: "file:///tmp/bank", Token: "test"},
+		{CustomerURL: "http://customer", BankURL: "http://bank"},
+		{CustomerURL: "http://example:invalid-secret@customer", BankURL: "http://bank", Token: "test"},
+		{CustomerURL: "http://customer", BankURL: "http://bank", Token: "test", BankTimeout: -1},
 	} {
-		if _, err := payments.New(cfg[0], cfg[1], cfg[2]); err == nil || strings.Contains(err.Error(), "invalid-secret") {
+		if _, err := payments.New(cfg); err == nil || strings.Contains(err.Error(), "invalid-secret") {
 			t.Error("expected a sanitized configuration error")
 		}
 	}

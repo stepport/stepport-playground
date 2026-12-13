@@ -114,7 +114,10 @@ UUID in `id`. The service then posts the three payment inputs to
 `POST /authorizations`. A 200 body must contain a `decision` of
 `AUTHORIZED` or `DECLINED`. Both calls and the payment response carry
 `X-Correlation-ID`. The bearer token stays with the Playground.
-Each dependency has a 500 ms deadline. Redirects and charge retries are disabled.
+Each attempt has a 500 ms deadline. Set `BANK_TIMEOUT` to a positive Go duration
+up to `3s` to leave time for customer calls and the HTTP response. Redirects and charge retries are disabled.
+Only a customer 503 triggers a second lookup with the same correlation ID.
+Use customer `22222222-2222-4222-8222-222222222222` to exhaust both attempts.
 
 | Status | Error code | Meaning |
 |---|---|---|
@@ -125,14 +128,42 @@ Each dependency has a 500 ms deadline. Redirects and charge retries are disabled
 | 415 | `UNSUPPORTED_MEDIA_TYPE` | Expected JSON or XML for the route |
 | 422 | `CUSTOMER_NOT_FOUND` | Customer returned 404. No bank call |
 | 502 | `INVALID_CUSTOMER_RESPONSE`, `INVALID_BANK_RESPONSE` | Unavailable dependency, unexpected status or invalid body |
+| 503 | `CUSTOMER_UNAVAILABLE` | Customer returned 503 twice. No bank call |
 | 504 | `CUSTOMER_TIMEOUT`, `BANK_TIMEOUT` | Dependency deadline exceeded |
+
+<a id="notifications"></a>
+## Test asynchronous notifications
+
+Delivery is off by default. Stop the original stack with `docker compose down`,
+then add the [notification service](../../compose.notifications.yaml) on
+loopback port 9093 (override with `NOTIFICATION_PORT`).
+
+```sh
+docker compose -f compose.yaml -f compose.notifications.yaml up --build --wait
+```
+
+[Create a payment](#payment), then check the journal and stop the stack.
+
+```sh
+curl -fsS http://127.0.0.1:9093/__admin/requests
+docker compose -f compose.yaml -f compose.notifications.yaml down
+```
+
+Each new authorization triggers one background `POST /notifications` with
+`X-Correlation-ID` and a JSON body containing only `paymentId`. The mock returns
+204. Declines, failed payments and idempotent replays never trigger delivery.
+The payment response does not wait for delivery. A failed or timed out
+notification (500 ms) leaves the payment unchanged. Delivery is never retried.
+On shutdown the server cancels outstanding notifications and waits for the
+workers to stop.
 
 <a id="external"></a>
 ## Run the binary outside Docker
 
 Use Go 1.26 and two compatible HTTP services. To reuse the bundled mocks,
 stop the previous stack with `docker compose down`, then run
-`docker compose up --wait customer bank`. Only `LISTEN_ADDR` is optional.
+`docker compose up --wait customer bank`. The optional settings are
+`LISTEN_ADDR`, `BANK_TIMEOUT` and `NOTIFICATION_URL` (notification base URL).
 Keep the service on a trusted test network.
 
 ```sh
@@ -162,4 +193,4 @@ git worktree remove ../playground-pinned
 
 See [contribution checks](../../CONTRIBUTING.md). Service tests belong here.
 The [framework scenarios](https://github.com/stepport/stepport-go/tree/main/acceptance/features)
-live in StepPort Go. The service supports P01–P09 and P16–P24.
+live in StepPort Go. The service supports P01–P24. Enable notifications for P14–P15.

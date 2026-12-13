@@ -10,7 +10,7 @@ import (
 )
 
 // These routes exercise the HTTP client without reading or changing payments.
-func registerTestRoutes(mux *http.ServeMux, s *service) {
+func registerTestRoutes(mux *http.ServeMux, s *Handler) {
 	mux.HandleFunc("GET /test/cookies", s.protect(echoLocale))
 	mux.HandleFunc("GET /test/redirect", s.protect(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/health", http.StatusFound)

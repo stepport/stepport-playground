@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-func (s *service) list(w http.ResponseWriter, r *http.Request) {
+func (s *Handler) list(w http.ResponseWriter, r *http.Request) {
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil || !validFilters(q) {
 		fail(w, http.StatusBadRequest, "INVALID_REQUEST")
@@ -35,7 +35,7 @@ func validFilters(q url.Values) bool {
 	return true
 }
 
-func (s *service) update(w http.ResponseWriter, r *http.Request) {
+func (s *Handler) update(w http.ResponseWriter, r *http.Request) {
 	var patch struct {
 		Description string `json:"description"`
 	}
@@ -54,7 +54,7 @@ func (s *service) update(w http.ResponseWriter, r *http.Request) {
 	respond(w, http.StatusOK, p)
 }
 
-func (s *service) refund(w http.ResponseWriter, r *http.Request) {
+func (s *Handler) refund(w http.ResponseWriter, r *http.Request) {
 	p, code := s.payments.refund(r.PathValue("id"))
 	switch code {
 	case "PAYMENT_NOT_FOUND":
@@ -66,7 +66,7 @@ func (s *service) refund(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *service) remove(w http.ResponseWriter, r *http.Request) {
+func (s *Handler) remove(w http.ResponseWriter, r *http.Request) {
 	if !s.payments.remove(r.PathValue("id")) {
 		fail(w, http.StatusNotFound, "PAYMENT_NOT_FOUND")
 		return

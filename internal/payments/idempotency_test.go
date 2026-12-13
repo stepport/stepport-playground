@@ -124,7 +124,7 @@ func TestConcurrentIdempotency(t *testing.T) {
 func TestIdempotencyFailureBoundary(t *testing.T) {
 	var lookups, charges atomic.Int32
 	customer := upstream(t, func(w http.ResponseWriter, r *http.Request) {
-		if lookups.Add(1) == 1 {
+		if lookups.Add(1) <= 2 {
 			w.WriteHeader(503)
 			return
 		}
@@ -135,12 +135,15 @@ func TestIdempotencyFailureBoundary(t *testing.T) {
 		fmt.Fprint(w, "invalid-secret")
 	})
 	api := newAPI(t, customer, bank)
-	for _, code := range []string{"INVALID_CUSTOMER_RESPONSE", "INVALID_BANK_RESPONSE", "INVALID_BANK_RESPONSE"} {
-		if got := response(t, api, keyed("retry", payload), 502); got["code"] != code {
-			t.Errorf("got %v, want %s", got, code)
+	if got := response(t, api, keyed("retry", payload), 503); got["code"] != "CUSTOMER_UNAVAILABLE" {
+		t.Errorf("expected exhausted customer retry, got %v", got)
+	}
+	for range 2 {
+		if got := response(t, api, keyed("retry", payload), 502); got["code"] != "INVALID_BANK_RESPONSE" {
+			t.Errorf("expected cached bank failure, got %v", got)
 		}
 	}
-	if lookups.Load() != 2 || charges.Load() != 1 || len(listIDs(t, api, "")) != 0 {
+	if lookups.Load() != 3 || charges.Load() != 1 || len(listIDs(t, api, "")) != 0 {
 		t.Error("only failures before the bank call should allow another attempt")
 	}
 }

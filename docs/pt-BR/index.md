@@ -117,8 +117,13 @@ UUID em `id`. Em seguida, o serviço envia os três campos de entrada para
 `POST /authorizations`. O corpo da resposta 200 deve conter `decision` com
 valor `AUTHORIZED` ou `DECLINED`. As duas chamadas e a resposta de pagamento
 levam `X-Correlation-ID`. O token Bearer fica no Playground.
-Cada dependência tem um limite de 500 ms. Os redirecionamentos e as novas
-tentativas de cobrança estão desativados.
+Cada tentativa tem um limite de 500 ms. Para mudar o prazo do banco,
+defina `BANK_TIMEOUT` com uma duração positiva do Go de até `3s`, deixando
+tempo para as consultas de cliente e para a resposta HTTP. Os
+redirecionamentos e as novas tentativas de cobrança estão desativados.
+Só uma resposta 503 do serviço de clientes provoca uma segunda consulta
+com o mesmo ID de correlação. Use o cliente `22222222-2222-4222-8222-222222222222`
+para esgotar as duas tentativas.
 
 | Status | Código de erro | Significado |
 |---|---|---|
@@ -129,14 +134,42 @@ tentativas de cobrança estão desativados.
 | 415 | `UNSUPPORTED_MEDIA_TYPE` | A rota exige JSON ou XML |
 | 422 | `CUSTOMER_NOT_FOUND` | O serviço de clientes retornou 404. O banco não foi chamado |
 | 502 | `INVALID_CUSTOMER_RESPONSE`, `INVALID_BANK_RESPONSE` | Dependência indisponível, status inesperado ou corpo inválido |
+| 503 | `CUSTOMER_UNAVAILABLE` | O serviço de clientes retornou 503 duas vezes. O banco não foi chamado |
 | 504 | `CUSTOMER_TIMEOUT`, `BANK_TIMEOUT` | Prazo da dependência esgotado |
+
+<a id="notifications"></a>
+## Teste notificações assíncronas
+
+O envio vem desativado. Pare o ambiente original com `docker compose down`
+e adicione o [serviço de notificações](../../compose.notifications.yaml)
+na porta 9093 de loopback (altere com `NOTIFICATION_PORT`).
+
+```sh
+docker compose -f compose.yaml -f compose.notifications.yaml up --build --wait
+```
+
+[Crie um pagamento](#payment), consulte o registro de chamadas e pare o ambiente.
+
+```sh
+curl -fsS http://127.0.0.1:9093/__admin/requests
+docker compose -f compose.yaml -f compose.notifications.yaml down
+```
+
+Cada nova autorização dispara um `POST /notifications` em segundo plano
+com `X-Correlation-ID` e um corpo JSON contendo apenas `paymentId`. O mock
+retorna 204. Recusas, falhas de pagamento e repetições idempotentes nunca
+disparam o envio. A resposta do pagamento não aguarda a entrega. Em caso
+de falha ou timeout da notificação (500 ms), o pagamento permanece inalterado.
+Não há novas tentativas de envio. Ao encerrar, o servidor cancela as notificações
+pendentes e aguarda o término das tarefas.
 
 <a id="external"></a>
 ## Execute o binário fora do Docker
 
 Use Go 1.26 e dois serviços HTTP compatíveis. Para reutilizar os mocks
 incluídos, pare o ambiente anterior com `docker compose down` e execute
-`docker compose up --wait customer bank`. Apenas `LISTEN_ADDR` é opcional.
+`docker compose up --wait customer bank`. As configurações opcionais são
+`LISTEN_ADDR`, `BANK_TIMEOUT` e `NOTIFICATION_URL` (URL base das notificações).
 Mantenha o serviço em uma rede de testes confiável.
 
 ```sh
@@ -167,4 +200,4 @@ git worktree remove ../playground-pinned
 
 Consulte as [verificações de contribuição](../../CONTRIBUTING.md).
 Os testes do serviço ficam aqui. Os [cenários do framework](https://github.com/stepport/stepport-go/tree/main/acceptance/features)
-ficam no StepPort Go. O serviço oferece suporte a P01–P09 e P16–P24.
+ficam no StepPort Go. O serviço oferece suporte a P01–P24. Ative as notificações para P14–P15.

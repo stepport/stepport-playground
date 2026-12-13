@@ -7,10 +7,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"time"
 )
 
 // Build a fresh request for each dependency. Only the correlation ID is propagated.
-func (s *service) call(ctx context.Context, method, target, trace string, input *request, result any) (int, error) {
+func call(ctx context.Context, method, target, trace string, timeout time.Duration, input, result any) (int, error) {
 	var body io.Reader
 	if input != nil {
 		data, err := json.Marshal(input)
@@ -27,11 +28,18 @@ func (s *service) call(ctx context.Context, method, target, trace string, input 
 	if input != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	res, err := s.client.Do(req)
+	client := http.Client{
+		Timeout:       timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return 0, err
 	}
 	defer res.Body.Close()
+	if result == nil {
+		return res.StatusCode, nil
+	}
 	if res.StatusCode != http.StatusOK {
 		return res.StatusCode, errors.New("unexpected dependency status")
 	}
