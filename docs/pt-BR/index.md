@@ -26,7 +26,7 @@ Os exemplos usam os valores padrão.
 ## Crie e consulte um pagamento
 
 Envie um inteiro positivo de 64 bits em centavos. A única moeda aceita é
-`BRL`. As duas rotas de pagamento exigem um token Bearer e um ID de correlação.
+`BRL`. Todas as rotas de pagamento exigem um token Bearer e um ID de correlação.
 Use o cliente de exemplo abaixo com os [mapeamentos incluídos](../../wiremock).
 
 ```sh
@@ -64,6 +64,50 @@ curl -i "$base/payments" -H "$auth" -H "$trace" \
   -d '{"customerId":"11111111-1111-4111-8111-111111111111","amount":0,"currency":"BRL"}'
 ```
 
+<a id="lifecycle"></a>
+## Gerencie pagamentos
+
+Use as variáveis do terminal da [criação](#payment). Este exemplo altera
+e depois exclui aquele pagamento.
+
+```sh
+curl -fsS "$base/payments?status=AUTHORIZED&status=DECLINED" -H "$auth" -H "$trace"
+curl -fsS -X PATCH "$base/payments/$id" -H "$auth" -H "$trace" \
+  -H 'Content-Type: application/json' -d '{"description":"Order 714"}'
+curl -fsS -X POST "$base/payments/$id/refund" -H "$auth" -H "$trace"
+curl -i -X DELETE "$base/payments/$id" -H "$auth" -H "$trace"
+```
+
+- `GET /payments` retorna um array ordenado por ID. Informe um UUID em
+  `customerId` e repita `status` para aceitar qualquer uma das decisões
+  listadas. Ambos os filtros são opcionais.
+- `PATCH /payments/{id}` aceita um objeto JSON contendo apenas uma
+  `description` com texto não vazio. Retorna o registro atualizado.
+- `POST /payments/{id}/refund` muda `AUTHORIZED` para `REFUNDED` uma única vez.
+  Pagamentos recusados não admitem estorno. O estorno é local ao serviço de teste.
+- `DELETE /payments/{id}` retorna 204 com corpo vazio. Uma consulta posterior retorna 404.
+
+Para criar um pagamento com idempotência, inclua um único header
+`Idempotency-Key` com valor não vazio em `POST /payments`. A chave é compartilhada
+entre clientes da mesma instância do servidor. Requisições simultâneas com os
+mesmos dados compartilham uma tentativa. Repetir a requisição retorna o corpo
+e o Location originais com status 201, mesmo após edição ou exclusão. A
+repetição nunca restaura um registro excluído. Alterar os dados retorna 409.
+Uma falha na consulta do cliente libera a chave. Após tentar chamar o banco,
+o serviço guarda até os erros, pois um timeout pode ocultar uma cobrança
+concluída. Reiniciar descarta chaves e pagamentos.
+
+<a id="transport"></a>
+## Verifique o comportamento HTTP
+
+As rotas de teste a seguir exigem os mesmos headers dos pagamentos e nunca
+chamam dependências. `GET /test/cookies` devolve um único cookie `locale`
+não vazio via Set-Cookie com `Secure`, `HttpOnly` e `SameSite=Lax`. Em HTTP local,
+inspecione o header da resposta diretamente. Um navegador pode recusar o cookie.
+`GET /test/redirect` retorna 302 para `/health`.
+`POST /test/xml` devolve um documento `application/xml` de até 64 KiB.
+Diretivas XML, inclusive DTDs, são rejeitadas.
+
 <a id="contract"></a>
 ## Contrato HTTP
 
@@ -80,8 +124,9 @@ tentativas de cobrança estão desativados.
 |---|---|---|
 | 400 | `MISSING_CORRELATION_ID`, `INVALID_REQUEST`, `INVALID_AMOUNT` | Correlação ausente, entrada inválida ou valor não positivo |
 | 401 | `UNAUTHORIZED` | Token ausente ou inválido. Inclui o desafio Bearer |
-| 404 | `PAYMENT_NOT_FOUND` | ID desconhecido em `GET /payments/{id}` |
-| 415 | `UNSUPPORTED_MEDIA_TYPE` | Envie `application/json` |
+| 404 | `PAYMENT_NOT_FOUND` | ID de pagamento desconhecido |
+| 409 | `IDEMPOTENCY_CONFLICT`, `NOT_AUTHORIZED`, `ALREADY_REFUNDED` | Chave reutilizada com dados diferentes ou estorno inválido |
+| 415 | `UNSUPPORTED_MEDIA_TYPE` | A rota exige JSON ou XML |
 | 422 | `CUSTOMER_NOT_FOUND` | O serviço de clientes retornou 404. O banco não foi chamado |
 | 502 | `INVALID_CUSTOMER_RESPONSE`, `INVALID_BANK_RESPONSE` | Dependência indisponível, status inesperado ou corpo inválido |
 | 504 | `CUSTOMER_TIMEOUT`, `BANK_TIMEOUT` | Prazo da dependência esgotado |
@@ -122,4 +167,4 @@ git worktree remove ../playground-pinned
 
 Consulte as [verificações de contribuição](../../CONTRIBUTING.md).
 Os testes do serviço ficam aqui. Os [cenários do framework](https://github.com/stepport/stepport-go/tree/main/acceptance/features)
-ficam no StepPort Go. O escopo inicial cobre P01–P07 e P16.
+ficam no StepPort Go. O serviço oferece suporte a P01–P09 e P16–P24.

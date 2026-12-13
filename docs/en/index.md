@@ -25,7 +25,7 @@ bank use ports 9090, 9091 and 9092. Override them with `PLAYGROUND_PORT`,
 ## Create and retrieve a payment
 
 Send a positive 64-bit integer in centavos. The only supported currency is
-`BRL`. Both payment routes require a bearer token and a correlation ID.
+`BRL`. All payment routes require a bearer token and a correlation ID.
 Use the sample customer below with the [bundled mappings](../../wiremock).
 
 ```sh
@@ -63,6 +63,48 @@ curl -i "$base/payments" -H "$auth" -H "$trace" \
   -d '{"customerId":"11111111-1111-4111-8111-111111111111","amount":0,"currency":"BRL"}'
 ```
 
+<a id="lifecycle"></a>
+## Manage payments
+
+Use the shell variables from [creation](#payment). This example changes
+and then deletes that payment.
+
+```sh
+curl -fsS "$base/payments?status=AUTHORIZED&status=DECLINED" -H "$auth" -H "$trace"
+curl -fsS -X PATCH "$base/payments/$id" -H "$auth" -H "$trace" \
+  -H 'Content-Type: application/json' -d '{"description":"Order 714"}'
+curl -fsS -X POST "$base/payments/$id/refund" -H "$auth" -H "$trace"
+curl -i -X DELETE "$base/payments/$id" -H "$auth" -H "$trace"
+```
+
+- `GET /payments` returns an array sorted by ID. Supply one `customerId` UUID
+  and repeat `status` to accept any listed decision. Both filters are optional.
+- `PATCH /payments/{id}` accepts a JSON object containing only a nonblank
+  `description`. It returns the updated record.
+- `POST /payments/{id}/refund` changes `AUTHORIZED` to `REFUNDED` once.
+  A declined payment cannot be refunded. A refund is local to this test service.
+- `DELETE /payments/{id}` returns 204 with an empty body. A later lookup returns 404.
+
+For idempotent creation, add one nonblank `Idempotency-Key` header to
+`POST /payments`. The key is shared across customers in one server instance.
+Concurrent requests with the same inputs share one attempt. Repeating the
+request returns the original 201 body and Location, even after an edit or
+deletion. A replay never restores a deleted record. Changing the input
+returns 409. A customer lookup failure releases the key. After an attempted
+bank call the service retains even an error result, since a timeout can hide
+a completed charge. Restarting clears the keys and payments.
+
+<a id="transport"></a>
+## Check HTTP behaviour
+
+The following test routes require the same headers as payments and never
+contact dependencies. `GET /test/cookies` echoes one nonblank `locale` cookie
+via Set-Cookie with `Secure`, `HttpOnly` and `SameSite=Lax`. For local HTTP,
+inspect the response header directly. A browser may decline to store the cookie.
+`GET /test/redirect` returns 302 to `/health`.
+`POST /test/xml` echoes one `application/xml` document up to 64 KiB.
+XML directives including DTDs are rejected.
+
 <a id="contract"></a>
 ## HTTP contract
 
@@ -78,8 +120,9 @@ Each dependency has a 500 ms deadline. Redirects and charge retries are disabled
 |---|---|---|
 | 400 | `MISSING_CORRELATION_ID`, `INVALID_REQUEST`, `INVALID_AMOUNT` | Missing correlation, invalid input or nonpositive amount |
 | 401 | `UNAUTHORIZED` | Missing or invalid token. Includes a Bearer challenge |
-| 404 | `PAYMENT_NOT_FOUND` | Unknown ID on `GET /payments/{id}` |
-| 415 | `UNSUPPORTED_MEDIA_TYPE` | Send `application/json` |
+| 404 | `PAYMENT_NOT_FOUND` | Unknown payment ID |
+| 409 | `IDEMPOTENCY_CONFLICT`, `NOT_AUTHORIZED`, `ALREADY_REFUNDED` | Reused key with different inputs or invalid refund |
+| 415 | `UNSUPPORTED_MEDIA_TYPE` | Expected JSON or XML for the route |
 | 422 | `CUSTOMER_NOT_FOUND` | Customer returned 404. No bank call |
 | 502 | `INVALID_CUSTOMER_RESPONSE`, `INVALID_BANK_RESPONSE` | Unavailable dependency, unexpected status or invalid body |
 | 504 | `CUSTOMER_TIMEOUT`, `BANK_TIMEOUT` | Dependency deadline exceeded |
@@ -119,4 +162,4 @@ git worktree remove ../playground-pinned
 
 See [contribution checks](../../CONTRIBUTING.md). Service tests belong here.
 The [framework scenarios](https://github.com/stepport/stepport-go/tree/main/acceptance/features)
-live in StepPort Go. The initial scope covers P01–P07 and P16.
+live in StepPort Go. The service supports P01–P09 and P16–P24.
