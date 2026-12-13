@@ -115,7 +115,7 @@ UUID in `id`. The service then posts the three payment inputs to
 `AUTHORIZED` or `DECLINED`. Both calls and the payment response carry
 `X-Correlation-ID`. The bearer token stays with the Playground.
 Each attempt has a 500 ms deadline. Set `BANK_TIMEOUT` to a positive Go duration
-such as `1s` to change the bank deadline. Redirects and charge retries are disabled.
+up to `3s` to leave time for customer calls and the HTTP response. Redirects and charge retries are disabled.
 Only a customer 503 triggers a second lookup with the same correlation ID.
 Use customer `22222222-2222-4222-8222-222222222222` to exhaust both attempts.
 

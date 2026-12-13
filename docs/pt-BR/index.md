@@ -118,7 +118,8 @@ UUID em `id`. Em seguida, o serviço envia os três campos de entrada para
 valor `AUTHORIZED` ou `DECLINED`. As duas chamadas e a resposta de pagamento
 levam `X-Correlation-ID`. O token Bearer fica no Playground.
 Cada tentativa tem um limite de 500 ms. Para mudar o prazo do banco,
-defina `BANK_TIMEOUT` com uma duração positiva do Go, como `1s`. Os
+defina `BANK_TIMEOUT` com uma duração positiva do Go de até `3s`, deixando
+tempo para as consultas de cliente e para a resposta HTTP. Os
 redirecionamentos e as novas tentativas de cobrança estão desativados.
 Só uma resposta 503 do serviço de clientes provoca uma segunda consulta
 com o mesmo ID de correlação. Use o cliente `22222222-2222-4222-8222-222222222222`

@@ -60,8 +60,10 @@ func newHandler() (*payments.Handler, error) {
 	}
 	if raw := os.Getenv("BANK_TIMEOUT"); raw != "" {
 		timeout, err := time.ParseDuration(raw)
-		if err != nil || timeout <= 0 {
-			return nil, errors.New("BANK_TIMEOUT must be a positive duration")
+		// Leave room in the 10 s write deadline for reading the body,
+		// two 500 ms customer calls and writing the error response.
+		if err != nil || timeout <= 0 || timeout > 3*time.Second {
+			return nil, errors.New("BANK_TIMEOUT must be a positive duration up to 3s")
 		}
 		cfg.BankTimeout = timeout
 	}

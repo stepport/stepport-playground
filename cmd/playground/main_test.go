@@ -29,7 +29,7 @@ func TestHandlerConfiguration(t *testing.T) {
 	t.Setenv("BANK_URL", "http://bank")
 	t.Setenv("NOTIFICATION_URL", "http://notify")
 	t.Setenv("PLAYGROUND_TOKEN", "test")
-	for _, raw := range []string{"", "300ms"} {
+	for _, raw := range []string{"", "300ms", "3s"} {
 		t.Setenv("BANK_TIMEOUT", raw)
 		handler, err := newHandler()
 		if err != nil {
@@ -37,7 +37,7 @@ func TestHandlerConfiguration(t *testing.T) {
 		}
 		handler.Close()
 	}
-	for _, raw := range []string{"malformed", "0s", "-1ms"} {
+	for _, raw := range []string{"malformed", "0s", "-1ms", "3001ms", "12s"} {
 		t.Setenv("BANK_TIMEOUT", raw)
 		if _, err := newHandler(); err == nil {
 			t.Errorf("expected rejection of %q", raw)
