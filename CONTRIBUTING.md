@@ -21,15 +21,22 @@ meaning before checking the translation box in the PR.
 
 ## Local checks
 
-From the repository root with Git, Python 3.12 and a current `origin/main`,
-stage new files and run the same checks as CI.
+From the repository root with Git, Go 1.26, Python 3.12 and a current
+`origin/main`, stage new files and run the checks below. The smoke test
+requires Docker Compose v2 with `--wait`. Use the [run guide](docs/en/index.md)
+to try a payment or run the service with external dependencies.
 
 ```sh
+gofmt -l cmd internal
+go vet ./...
+go build ./...
+go test -race -cover ./...
+python3 scripts/smoke.py
 python3 -B -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/check_docs.py --base origin/main
 ```
 
-The checker compares tracked changes from the common ancestor and validates
+The documentation checker compares tracked changes from the common ancestor and validates
 the current trees, section IDs, fenced blocks and local Markdown links.
 Omit `--base` for a structural check without Git history. Neither mode checks
 the meaning of translated prose.

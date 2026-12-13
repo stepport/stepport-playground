@@ -3,7 +3,7 @@
 Build an independent Go payments service for reproducible HTTP component tests.
 Read the [English guide](docs/en/index.md) and its
 [Portuguese counterpart](docs/pt-BR/index.md). Coordinate the contract with
-[StepPort Go scenarios](https://github.com/stepport/stepport-go/issues/2).
+[StepPort Go scenarios](https://github.com/stepport/stepport-go/tree/main/acceptance/features).
 
 - Never import StepPort. Keep framework acceptance tests in stepport-go.
   Prefer net/http, in-memory state, controlled isolation and scoped test resets.
@@ -29,11 +29,18 @@ Read the [English guide](docs/en/index.md) and its
 
 - Update affected contracts, tests and examples. Mirror paths and meaning
   across both docs trees in the same PR. Explicitly review translations.
-- No Go build or runtime exists yet. Add build, run and test commands with
-  the first sources. For now use Git and Python 3.12 from the repository root
-  after staging new files and refreshing origin/main.
+- Use Go 1.26, Git and Python 3.12 from the repository root. Stage new
+  files and refresh origin/main. Keep the local build independent of GHCR.
+  See the [run guide](docs/en/index.md#run) for environment variables.
+  Use `docker compose up --build --wait` for interactive runs. The smoke
+  test creates and removes its own Compose project.
 
 ```sh
+gofmt -l cmd internal
+go vet ./...
+go build ./...
+go test -race -cover ./...
+python3 scripts/smoke.py
 python3 -B -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/check_docs.py --base origin/main
 ```
