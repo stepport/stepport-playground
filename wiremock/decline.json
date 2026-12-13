@@ -1,0 +1,16 @@
+{
+  "priority": 9,
+  "request": {
+    "method": "POST",
+    "urlPath": "/authorizations",
+    "bodyPatterns": [
+      {"matchesJsonPath": {"expression": "$.customerId", "equalTo": "11111111-1111-4111-8111-111111111111"}},
+      {"matchesJsonPath": {"expression": "$.amount", "equalTo": "9999"}}
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": {"Content-Type": "application/json"},
+    "jsonBody": {"decision": "DECLINED"}
+  }
+}
