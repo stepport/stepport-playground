@@ -3,6 +3,8 @@ package payments
 import (
 	"crypto/rand"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 )
 
@@ -15,13 +17,15 @@ type request struct {
 type payment struct {
 	ID string `json:"id"`
 	request
-	Status string `json:"status"`
+	Status      string `json:"status"`
+	Description string `json:"description,omitempty"`
 }
 
 // Each handler owns its store. Disposing of the handler resets only its data.
 type store struct {
-	mu      sync.RWMutex
-	entries map[string]payment
+	mu       sync.RWMutex
+	entries  map[string]payment
+	attempts map[string]*attempt
 }
 
 func (s *store) record(input request, decision string) payment {
@@ -45,4 +49,88 @@ func (s *store) lookup(id string) (payment, bool) {
 	defer s.mu.RUnlock()
 	p, ok := s.entries[id]
 	return p, ok
+}
+
+// An attempt holds the original result independently of later updates and
+// deletion. Closing done publishes the result to all waiting requests.
+type attempt struct {
+	input  request
+	done   chan struct{}
+	result creation
+}
+
+func (s *store) reserve(key string, input request) (entry *attempt, existing bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry := s.attempts[key]; entry != nil {
+		return entry, true
+	}
+	if s.attempts == nil {
+		s.attempts = make(map[string]*attempt)
+	}
+	entry = &attempt{input: input, done: make(chan struct{})}
+	s.attempts[key] = entry
+	return entry, false
+}
+
+func (s *store) complete(key string, entry *attempt, result creation, bankCalled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !bankCalled {
+		delete(s.attempts, key)
+	}
+	entry.result = result
+	close(entry.done)
+}
+
+func (s *store) list(customer string, statuses []string) []payment {
+	result := []payment{}
+	s.mu.RLock()
+	for _, p := range s.entries {
+		if customer != "" && customer != p.CustomerID {
+			continue
+		}
+		if len(statuses) == 0 || slices.Contains(statuses, p.Status) {
+			result = append(result, p)
+		}
+	}
+	s.mu.RUnlock()
+	slices.SortFunc(result, func(a, b payment) int { return strings.Compare(a.ID, b.ID) })
+	return result
+}
+
+func (s *store) describe(id, text string) (payment, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.entries[id]
+	if ok {
+		p.Description = text
+		s.entries[id] = p
+	}
+	return p, ok
+}
+
+func (s *store) refund(id string) (payment, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.entries[id]
+	switch {
+	case !ok:
+		return payment{}, "PAYMENT_NOT_FOUND"
+	case p.Status == "REFUNDED":
+		return payment{}, "ALREADY_REFUNDED"
+	case p.Status != "AUTHORIZED":
+		return payment{}, "NOT_AUTHORIZED"
+	}
+	p.Status = "REFUNDED"
+	s.entries[id] = p
+	return p, ""
+}
+
+func (s *store) remove(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.entries[id]
+	delete(s.entries, id)
+	return ok
 }

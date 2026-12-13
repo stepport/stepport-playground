@@ -2,6 +2,7 @@
 package payments
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -51,7 +52,12 @@ func New(customerURL, bankURL, token string) (http.Handler, error) {
 		respond(w, http.StatusOK, map[string]string{"status": "UP"})
 	})
 	mux.HandleFunc("POST /payments", s.protect(s.create))
+	mux.HandleFunc("GET /payments", s.protect(s.list))
 	mux.HandleFunc("GET /payments/{id}", s.protect(s.get))
+	mux.HandleFunc("PATCH /payments/{id}", s.protect(s.update))
+	mux.HandleFunc("DELETE /payments/{id}", s.protect(s.remove))
+	mux.HandleFunc("POST /payments/{id}/refund", s.protect(s.refund))
+	registerTestRoutes(mux, s)
 	return mux, nil
 }
 
@@ -84,16 +90,26 @@ func (s *service) get(w http.ResponseWriter, r *http.Request) {
 
 var customerID = regexp.MustCompile(`^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$`)
 
-func (s *service) create(w http.ResponseWriter, r *http.Request) {
+func decodeRequest(w http.ResponseWriter, r *http.Request, target any) bool {
 	if contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || contentType != "application/json" {
 		fail(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE")
-		return
+		return false
 	}
-	var input request
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&input) != nil || dec.Decode(new(any)) != io.EOF ||
-		!customerID.MatchString(input.CustomerID) || input.Currency != "BRL" {
+	if dec.Decode(target) != nil || dec.Decode(new(any)) != io.EOF {
+		fail(w, http.StatusBadRequest, "INVALID_REQUEST")
+		return false
+	}
+	return true
+}
+
+func (s *service) create(w http.ResponseWriter, r *http.Request) {
+	var input request
+	if !decodeRequest(w, r, &input) {
+		return
+	}
+	if !customerID.MatchString(input.CustomerID) || input.Currency != "BRL" {
 		fail(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
@@ -102,18 +118,63 @@ func (s *service) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	keys := r.Header.Values("Idempotency-Key")
+	if len(keys) > 1 || len(keys) == 1 && strings.TrimSpace(keys[0]) == "" {
+		fail(w, http.StatusBadRequest, "INVALID_REQUEST")
+		return
+	}
+	key := r.Header.Get("Idempotency-Key")
 	ctx, trace := r.Context(), r.Header.Get(correlation)
+	if key == "" {
+		result, _ := s.authorize(ctx, trace, input)
+		result.write(w)
+		return
+	}
+
+	entry, existing := s.payments.reserve(key, input)
+	if existing {
+		if entry.input != input {
+			fail(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT")
+			return
+		}
+		select {
+		case <-entry.done:
+			entry.result.write(w)
+		case <-ctx.Done():
+		}
+		return
+	}
+	result, bankCalled := s.authorize(ctx, trace, input)
+	s.payments.complete(key, entry, result, bankCalled)
+	result.write(w)
+}
+
+type creation struct {
+	payment payment
+	status  int
+	code    string
+}
+
+func (c creation) write(w http.ResponseWriter) {
+	if c.code != "" {
+		fail(w, c.status, c.code)
+		return
+	}
+	w.Header().Set("Location", "/payments/"+c.payment.ID)
+	respond(w, http.StatusCreated, c.payment)
+}
+
+// Once the bank is contacted even a timeout may represent a charge.
+func (s *service) authorize(ctx context.Context, trace string, input request) (result creation, bankCalled bool) {
 	var customer struct {
 		ID string `json:"id"`
 	}
 	status, err := s.call(ctx, http.MethodGet, s.customerURL+"/customers/"+input.CustomerID, trace, nil, &customer)
 	if status == http.StatusNotFound {
-		fail(w, http.StatusUnprocessableEntity, "CUSTOMER_NOT_FOUND")
-		return
+		return creation{status: http.StatusUnprocessableEntity, code: "CUSTOMER_NOT_FOUND"}, false
 	}
 	if err != nil || customer.ID != input.CustomerID {
-		dependencyError(w, "CUSTOMER", err)
-		return
+		return dependencyError("CUSTOMER", err), false
 	}
 
 	var bank struct {
@@ -121,12 +182,9 @@ func (s *service) create(w http.ResponseWriter, r *http.Request) {
 	}
 	_, err = s.call(ctx, http.MethodPost, s.bankURL+"/authorizations", trace, &input, &bank)
 	if err != nil || (bank.Decision != "AUTHORIZED" && bank.Decision != "DECLINED") {
-		dependencyError(w, "BANK", err)
-		return
+		return dependencyError("BANK", err), true
 	}
-	p := s.payments.record(input, bank.Decision)
-	w.Header().Set("Location", "/payments/"+p.ID)
-	respond(w, http.StatusCreated, p)
+	return creation{payment: s.payments.record(input, bank.Decision)}, true
 }
 
 func fail(w http.ResponseWriter, status int, code string) {

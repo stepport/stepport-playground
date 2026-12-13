@@ -45,10 +45,9 @@ func (s *service) call(ctx context.Context, method, target, trace string, input 
 	return res.StatusCode, json.Unmarshal(data, result)
 }
 
-func dependencyError(w http.ResponseWriter, name string, err error) {
+func dependencyError(name string, err error) creation {
 	if errors.Is(err, context.DeadlineExceeded) {
-		fail(w, http.StatusGatewayTimeout, name+"_TIMEOUT")
-		return
+		return creation{status: http.StatusGatewayTimeout, code: name + "_TIMEOUT"}
 	}
-	fail(w, http.StatusBadGateway, "INVALID_"+name+"_RESPONSE")
+	return creation{status: http.StatusBadGateway, code: "INVALID_" + name + "_RESPONSE"}
 }
