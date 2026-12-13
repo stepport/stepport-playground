@@ -1,20 +1,13 @@
-x-wiremock: &wiremock
-  image: wiremock/wiremock:3.13.2-3@sha256:0d4ecb3e4dc8213fd7a4d37d6a78f6e6b553a6d2e15bd51b0999781282ac61b3
-  healthcheck:
-    test: ["CMD", "curl", "-fsS", "http://localhost:8080/__admin/health"]
-    interval: 2s
-    timeout: 3s
-    retries: 20
-
 services:
   customer:
-    <<: *wiremock
+    extends: {file: compose.wiremock.yaml, service: wiremock}
     ports:
       - "127.0.0.1:${CUSTOMER_PORT:-9091}:8080"
     volumes:
       - ./wiremock/customer.json:/home/wiremock/mappings/customer.json:ro
+      - ./wiremock/unavailable.json:/home/wiremock/mappings/unavailable.json:ro
   bank:
-    <<: *wiremock
+    extends: {file: compose.wiremock.yaml, service: wiremock}
     ports:
       - "127.0.0.1:${BANK_PORT:-9092}:8080"
     volumes:
@@ -25,6 +18,7 @@ services:
     environment:
       NO_PROXY: customer,bank,localhost,127.0.0.1
       CUSTOMER_URL: http://customer:8080
+      BANK_TIMEOUT: ${BANK_TIMEOUT:-500ms}
       BANK_URL: http://bank:8080
       PLAYGROUND_TOKEN: ${PLAYGROUND_TOKEN:-local-example}
     ports:

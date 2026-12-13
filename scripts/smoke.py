@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import time
 import uuid
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -13,18 +14,19 @@ CUSTOMER = "11111111-1111-4111-8111-111111111111"
 def run():
     project = "payments-" + uuid.uuid4().hex
     env = dict(os.environ, PLAYGROUND_PORT="0", CUSTOMER_PORT="0", BANK_PORT="0",
-               PLAYGROUND_TOKEN="smoke-example")
+               NOTIFICATION_PORT="0", BANK_TIMEOUT="500ms", PLAYGROUND_TOKEN="smoke-example")
 
     def compose(*args, capture=False):
         return subprocess.run(
-            ["docker", "compose", "-f", "compose.yaml", "-p", project, *args],
+            ["docker", "compose", "-f", "compose.yaml", "-f", "compose.notifications.yaml",
+             "-p", project, *args],
             env=env, stdout=subprocess.PIPE if capture else None, text=True, check=True
         ).stdout
 
     try:
         compose("up", "--build", "--wait", "--wait-timeout", "90")
         urls = {name: "http://" + compose("port", name, "8080", capture=True).strip()
-                for name in ("playground", "customer", "bank")}
+                for name in ("playground", "customer", "bank", "notification")}
         verify(urls, env["PLAYGROUND_TOKEN"])
     finally:
         compose("down", "--volumes", "--rmi", "local")
@@ -69,6 +71,8 @@ def verify(urls, token):
 
         if decision == "AUTHORIZED":
             selected = "/payments/" + key
+            authorized_id = key
+            trace = headers["X-Correlation-ID"]
 
     listing = send(f"/payments?customerId={CUSTOMER}&status=DECLINED&status=AUTHORIZED", 200, headers)
     if sorted(p["status"] for p in listing) != ["AUTHORIZED", "DECLINED"]:
@@ -89,7 +93,11 @@ def verify(urls, token):
     if send("/payments", 422, headers, missing) != {"code": "CUSTOMER_NOT_FOUND"}:
         raise ValueError("Unexpected unknown customer response")
 
-    for service, count in [("customer", 3), ("bank", 2)]:
+    unavailable = dict(body, customerId="22222222-2222-4222-8222-222222222222")
+    if send("/payments", 503, headers, unavailable) != {"code": "CUSTOMER_UNAVAILABLE"}:
+        raise ValueError("Unexpected customer retry result")
+
+    for service, count in [("customer", 5), ("bank", 2)]:
         calls = send("/__admin/requests", 200, service=service)["requests"]
         if len(calls) != count:
             raise ValueError(f"{service} received {len(calls)} calls, expected {count}")
@@ -97,7 +105,25 @@ def verify(urls, token):
             json.loads(call["request"]["body"])["customerId"] != CUSTOMER for call in calls
         ):
             raise ValueError("Unknown customer reached the bank")
-    print("Passed health, authorization, decline, replay, lifecycle and forbidden bank call checks.")
+    # Observe the whole window to catch late deliveries after replay or decline.
+    deadline = time.monotonic() + 2
+    while True:
+        calls = send("/__admin/requests", 200, service="notification")["requests"]
+        if len(calls) > 1:
+            raise ValueError("Unexpected duplicate or forbidden notification")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(remaining, 0.1))
+    if len(calls) != 1:
+        raise ValueError("Missing authorization notification")
+    notice = calls[0]["request"]
+    headers = {k.lower(): v for k, v in notice["headers"].items()}
+    if (notice["method"] != "POST" or notice["url"] != "/notifications"
+            or json.loads(notice["body"]) != {"paymentId": authorized_id}
+            or headers.get("x-correlation-id") != trace or "authorization" in headers):
+        raise ValueError("Unexpected notification request")
+    print("Passed payments, replay, lifecycle, retries, notification and forbidden call checks.")
 
 
 if __name__ == "__main__":

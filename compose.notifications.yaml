@@ -1,0 +1,14 @@
+services:
+  notification:
+    extends: {file: compose.wiremock.yaml, service: wiremock}
+    ports:
+      - "127.0.0.1:${NOTIFICATION_PORT:-9093}:8080"
+    volumes:
+      - ./wiremock/notification.json:/home/wiremock/mappings/notification.json:ro
+  playground:
+    environment:
+      NO_PROXY: customer,bank,notification,localhost,127.0.0.1
+      NOTIFICATION_URL: http://notification:8080
+    depends_on:
+      notification:
+        condition: service_healthy
