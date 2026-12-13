@@ -1,0 +1,45 @@
+# StepPort Playground
+
+Build an independent Go payments service for reproducible HTTP component tests.
+Read the [English guide](docs/en/index.md) and its
+[Portuguese counterpart](docs/pt-BR/index.md). Coordinate the contract with
+[StepPort Go scenarios](https://github.com/stepport/stepport-go/issues/2).
+
+- Never import StepPort. Keep framework acceptance tests in stepport-go.
+  Prefer net/http, in-memory state, controlled isolation and scoped test resets.
+  Simulate customer, bank and notification services externally.
+- Verify the service independently, including failures and forbidden calls.
+  Avoid shared test data and unbounded retries. Redact credentials.
+- Version the HTTP contract and service independently. Coordinate breaking
+  changes with stepport-go, which pins a revision. Keep a local build path
+  before publishing any ghcr.io/stepport/stepport-playground image.
+
+## Before each task
+
+1. Read this file and [CONTRIBUTING.md](CONTRIBUTING.md). Check the remote,
+   `git status -sb`, `git branch -avv`, recent commits and existing changes.
+2. Check open PRs, GitHub Issues and the active milestone here. Follow linked
+   dependencies across repositories. Resume work in progress first, then
+   select the next unblocked issue. Check for duplicates before creating
+   anything. Keep backlog and handoffs on GitHub.
+3. Preserve others' edits. Use a focused GitHub Flow branch off current
+   `main`, Conventional Commits and English for all technical work.
+
+## Before handoff
+
+- Update affected contracts, tests and examples. Mirror paths and meaning
+  across both docs trees in the same PR. Explicitly review translations.
+- No Go build or runtime exists yet. Add build, run and test commands with
+  the first sources. For now use Git and Python 3.12 from the repository root
+  after staging new files and refreshing origin/main.
+
+```sh
+python3 -B -m unittest discover -s scripts -p 'test_*.py'
+python3 scripts/check_docs.py --base origin/main
+```
+
+- Open or update the PR with `Closes #N`, checks and compatibility impact.
+  Follow SemVer. Never push to main, merge, release or publish without explicit
+  maintainer authorization. Use squash merges and delete merged branches.
+- If interrupted, record completed work, tests, blockers and the next action
+  on the existing issue or PR so another contributor can resume.
