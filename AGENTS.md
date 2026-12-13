@@ -13,6 +13,8 @@ Read the [English guide](docs/en/index.md) and its
 - Version the HTTP contract and service independently. Coordinate breaking
   changes with stepport-go, which pins a revision. Keep a local build path
   before publishing any ghcr.io/stepport/stepport-playground image.
+  Read [image checks](docs/en/release.md) and run the build-only check on the
+  committed candidate. Never enable publishing or create tags without approval.
 
 ## Before each task
 
@@ -29,7 +31,7 @@ Read the [English guide](docs/en/index.md) and its
 
 - Update affected contracts, tests and examples. Mirror paths and meaning
   across both docs trees in the same PR. Explicitly review translations.
-- Use Go 1.26, Git and Python 3.12 from the repository root. Stage new
+- Use the latest Go 1.26 patch, Git and Python 3.12 from the repository root. Stage new
   files and refresh origin/main. Keep the local build independent of GHCR.
   See the [run guide](docs/en/index.md#run) for environment variables.
   Use `docker compose up --build --wait` for interactive runs. The smoke
@@ -41,6 +43,7 @@ go vet ./...
 go build ./...
 go test -race -cover ./...
 python3 scripts/smoke.py
+python3 -B scripts/build_image.py v0.1.0 --revision "$(git rev-parse HEAD)"
 python3 -B -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/check_docs.py --base origin/main
 ```
