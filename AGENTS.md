@@ -46,7 +46,13 @@ python3 scripts/check_docs.py --base origin/main
 ```
 
 - Open or update the PR with `Closes #N`, checks and compatibility impact.
-  Follow SemVer. Never push to main, merge, release or publish without explicit
-  maintainer authorization. Use squash merges and delete merged branches.
+  Follow SemVer. Use squash merges and delete merged branches.
+- The maintainer authorizes agents to review and merge dependency-only PRs
+  opened by GitHub Dependabot (`dependabot[bot]`, user ID `49699333`) from
+  this repository into `main`. Check the full diff, compatibility, pins and
+  security. Require passing CI on the reviewed head, recheck after updates,
+  merge that exact SHA and verify CI on main. Leave risky changes open.
+- Never bypass branch rules. Direct pushes to main, other merges, releases
+  and publication require separate explicit maintainer authorization.
 - If interrupted, record completed work, tests, blockers and the next action
   on the existing issue or PR so another contributor can resume.
