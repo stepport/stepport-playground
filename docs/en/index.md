@@ -99,7 +99,9 @@ a completed charge. Restarting clears the keys and payments.
 
 The following test routes require the same headers as payments and never
 contact dependencies. `GET /test/cookies` echoes one nonblank `locale` cookie
-via Set-Cookie. `GET /test/redirect` returns 302 to `/health`.
+via Set-Cookie with `Secure`, `HttpOnly` and `SameSite=Lax`. For local HTTP,
+inspect the response header directly. A browser may decline to store the cookie.
+`GET /test/redirect` returns 302 to `/health`.
 `POST /test/xml` echoes one `application/xml` document up to 64 KiB.
 XML directives including DTDs are rejected.
 

@@ -24,7 +24,10 @@ func echoLocale(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: "locale", Value: cookies[0].Value, Path: "/"})
+	http.SetCookie(w, &http.Cookie{
+		Name: "locale", Value: cookies[0].Value, Path: "/",
+		Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode,
+	})
 	respond(w, http.StatusOK, map[string]string{"status": "OK"})
 }
 

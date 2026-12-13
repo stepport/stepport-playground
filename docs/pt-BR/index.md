@@ -102,7 +102,9 @@ concluída. Reiniciar descarta chaves e pagamentos.
 
 As rotas de teste a seguir exigem os mesmos headers dos pagamentos e nunca
 chamam dependências. `GET /test/cookies` devolve um único cookie `locale`
-não vazio via Set-Cookie. `GET /test/redirect` retorna 302 para `/health`.
+não vazio via Set-Cookie com `Secure`, `HttpOnly` e `SameSite=Lax`. Em HTTP local,
+inspecione o header da resposta diretamente. Um navegador pode recusar o cookie.
+`GET /test/redirect` retorna 302 para `/health`.
 `POST /test/xml` devolve um documento `application/xml` de até 64 KiB.
 Diretivas XML, inclusive DTDs, são rejeitadas.
 

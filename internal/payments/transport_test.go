@@ -36,7 +36,10 @@ func TestTransportRoutes(t *testing.T) {
 	api.ServeHTTP(w, r)
 	cookies := w.Result().Cookies()
 	if w.Code != 200 || len(cookies) != 1 || cookies[0].Name != "locale" || cookies[0].Value != "pt-BR" {
-		t.Error("expected only the locale cookie")
+		t.Fatal("expected only the locale cookie")
+	}
+	if !cookies[0].Secure || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteLaxMode {
+		t.Error("expected Secure, HttpOnly and SameSite=Lax on the locale cookie")
 	}
 	for _, cookie := range []string{"", "locale=", "locale=en; locale=pt-BR"} {
 		r := request("GET", "/test/cookies", "")
