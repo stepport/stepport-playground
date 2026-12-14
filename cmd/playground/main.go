@@ -56,12 +56,13 @@ func newHandler() (*payments.Handler, error) {
 		CustomerURL:     os.Getenv("CUSTOMER_URL"),
 		BankURL:         os.Getenv("BANK_URL"),
 		NotificationURL: os.Getenv("NOTIFICATION_URL"),
+		PostgresURL:     os.Getenv("PLAYGROUND_POSTGRES_URL"),
 		Token:           os.Getenv("PLAYGROUND_TOKEN"),
 	}
 	if raw := os.Getenv("BANK_TIMEOUT"); raw != "" {
 		timeout, err := time.ParseDuration(raw)
 		// Leave room in the 10 s write deadline for reading the body,
-		// two 500 ms customer calls and writing the error response.
+		// two 500 ms customer calls, an optional write and the response.
 		if err != nil || timeout <= 0 || timeout > 3*time.Second {
 			return nil, errors.New("BANK_TIMEOUT must be a positive duration up to 3s")
 		}

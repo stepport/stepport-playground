@@ -9,7 +9,7 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: docker
-    directory: /
+    directories: ["/", "/postgres"]
     schedule:
       interval: weekly
   - package-ecosystem: docker-compose

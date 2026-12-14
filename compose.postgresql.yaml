@@ -1,0 +1,22 @@
+services:
+  postgres:
+    build: ./postgres
+    environment:
+      POSTGRES_DB: payments
+      POSTGRES_PASSWORD: ${PLAYGROUND_DB_PASSWORD:?Set a disposable database password}
+      WRITER_PASSWORD: ${PLAYGROUND_WRITER_PASSWORD:?Set a disposable hex writer password}
+      READER_PASSWORD: ${PLAYGROUND_READER_PASSWORD:?Set a disposable reader password}
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      # The initialization server only listens on a Unix socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "payments"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  playground:
+    environment:
+      PLAYGROUND_POSTGRES_URL: postgres://payment_writer:${PLAYGROUND_WRITER_PASSWORD:?Set a disposable hex writer password}@postgres:5432/payments?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy

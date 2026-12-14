@@ -28,20 +28,22 @@ type store struct {
 	attempts map[string]*attempt
 }
 
-func (s *store) record(input request, decision string) payment {
+func newPayment(input request, decision string) payment {
 	var id [16]byte
 	rand.Read(id[:])
 	id[6] = id[6]&0x0f | 0x40
 	id[8] = id[8]&0x3f | 0x80
 	key := fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
-	p := payment{ID: key, request: input, Status: decision}
+	return payment{ID: key, request: input, Status: decision}
+}
+
+func (s *store) record(p payment) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.entries == nil {
 		s.entries = make(map[string]payment)
 	}
-	s.entries[key] = p
-	return p
+	s.entries[p.ID] = p
 }
 
 func (s *store) lookup(id string) (payment, bool) {

@@ -12,7 +12,8 @@ func TestConcurrentStorage(t *testing.T) {
 	for i := range 64 {
 		wg.Go(func() {
 			input := request{CustomerID: fmt.Sprint(i), Amount: int64(i + 1), Currency: "BRL"}
-			p := data.record(input, "AUTHORIZED")
+			p := newPayment(input, "AUTHORIZED")
+			data.record(p)
 			if got, ok := data.lookup(p.ID); !ok || got != p {
 				t.Errorf("lookup %q returned %+v", p.ID, got)
 			}

@@ -20,8 +20,10 @@ const maxBody = 64 << 10
 const defaultTimeout = 500 * time.Millisecond
 
 // Config sets dependency URLs and caller credentials. A zero BankTimeout uses 500 ms.
+// An empty PostgresURL keeps payment creation entirely in memory.
 type Config struct {
 	CustomerURL, BankURL, NotificationURL string
+	PostgresURL                           string
 	Token                                 string
 	BankTimeout                           time.Duration
 }
@@ -33,6 +35,7 @@ type Handler struct {
 	customerURL, bankURL string
 	token                string
 	bankTimeout          time.Duration
+	insertCreation       func(context.Context, payment) error
 	notifications        notifier
 }
 
@@ -66,6 +69,13 @@ func New(cfg Config) (*Handler, error) {
 		bankURL:     strings.TrimRight(cfg.BankURL, "/"),
 		bankTimeout: cfg.BankTimeout,
 		token:       cfg.Token,
+	}
+	if cfg.PostgresURL != "" {
+		insert, err := postgresWriter(cfg.PostgresURL)
+		if err != nil {
+			return nil, err
+		}
+		s.insertCreation = insert
 	}
 	if cfg.NotificationURL != "" {
 		s.notifications.url = strings.TrimRight(cfg.NotificationURL, "/") + "/notifications"
@@ -218,7 +228,17 @@ func (s *Handler) authorize(ctx context.Context, trace string, input request) (r
 	if err != nil || (bank.Decision != "AUTHORIZED" && bank.Decision != "DECLINED") {
 		return dependencyError("BANK", err), true
 	}
-	p := s.payments.record(input, bank.Decision)
+	p := newPayment(input, bank.Decision)
+	if s.insertCreation != nil {
+		// Keep the key reserved until commit. Even a lost acknowledgement
+		// must leave a final result so a replay cannot charge again.
+		writeCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
+		defer cancel()
+		if err := s.insertCreation(writeCtx, p); err != nil {
+			return creation{status: http.StatusServiceUnavailable, code: "PAYMENT_STORAGE_UNAVAILABLE"}, true
+		}
+	}
+	s.payments.record(p)
 	if p.Status == "AUTHORIZED" {
 		s.notifications.dispatch(p.ID, trace)
 	}

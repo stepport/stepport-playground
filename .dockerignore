@@ -2,4 +2,5 @@
 !cmd/
 !internal/
 !go.mod
+!go.sum
 **/*_test.go
