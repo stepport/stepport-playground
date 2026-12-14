@@ -59,4 +59,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 -B scripts/postgresql.py
+      - name: Test the fixture with an owner-only initialization file
+        run: |
+          chmod 600 postgres/init.sql
+          python3 -B scripts/postgresql.py

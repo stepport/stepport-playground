@@ -68,7 +68,8 @@ second payment with a different ID would also appear.
 <a id="configuration"></a>
 ## Configure the writer
 
-The [initialization script](../../postgres/init.sql) grants `payment_writer`
+Compose builds a [local test image](../../postgres/Dockerfile) from a pinned
+PostgreSQL base. The [initialization script](../../postgres/init.sql) grants `payment_writer`
 insert access and `payment_reader` read access to the creation table. Compose
 publishes no PostgreSQL port on the host. The example runs `psql` over the
 local socket inside the container. PostgreSQL uses a temporary filesystem.

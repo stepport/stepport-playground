@@ -71,9 +71,11 @@ com ID diferente também apareça.
 <a id="configuration"></a>
 ## Configure a gravação
 
-O [script de inicialização](../../postgres/init.sql) concede a `payment_writer`
-permissão de inserção e a `payment_reader` permissão de leitura na tabela de
-criações. O Compose mantém o PostgreSQL sem portas publicadas no host. O
+O Compose cria uma [imagem local de teste](../../postgres/Dockerfile) a partir
+de uma versão fixa do PostgreSQL. O [script de inicialização](../../postgres/init.sql)
+concede a `payment_writer` permissão de inserção e a `payment_reader` permissão
+de leitura na tabela de criações. O Compose mantém o PostgreSQL sem portas
+publicadas no host. O
 exemplo executa o `psql` pelo socket local dentro do contêiner. O PostgreSQL
 usa um sistema de arquivos temporário. Parar o contêiner descarta todas as
 linhas. Use apenas dados sintéticos e uma base separada por suíte. Mantenha
