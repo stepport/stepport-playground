@@ -50,3 +50,13 @@ jobs:
           python3 scripts/build_image.py v0.1.0 --revision "$GITHUB_SHA" --archive "$RUNNER_TEMP/playground.tar"
           docker image load --input "$RUNNER_TEMP/playground.tar"
           docker image inspect "$(cat "$RUNNER_TEMP/playground.tar.id")" --format '{{.Id}}'
+
+  postgres:
+    name: PostgreSQL creation and replay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -B scripts/postgresql.py

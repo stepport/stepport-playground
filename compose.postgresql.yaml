@@ -1,0 +1,24 @@
+services:
+  postgres:
+    image: postgres:17.12-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    environment:
+      POSTGRES_DB: payments
+      POSTGRES_PASSWORD: ${PLAYGROUND_DB_PASSWORD:?Set a disposable database password}
+      WRITER_PASSWORD: ${PLAYGROUND_WRITER_PASSWORD:?Set a disposable hex writer password}
+      READER_PASSWORD: ${PLAYGROUND_READER_PASSWORD:?Set a disposable reader password}
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/01-payments.sql:ro
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      # The initialization server only listens on a Unix socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "payments"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  playground:
+    environment:
+      PLAYGROUND_POSTGRES_URL: postgres://payment_writer:${PLAYGROUND_WRITER_PASSWORD:?Set a disposable hex writer password}@postgres:5432/payments?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy

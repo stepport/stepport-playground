@@ -29,6 +29,7 @@ func TestHandlerConfiguration(t *testing.T) {
 	t.Setenv("BANK_URL", "http://bank")
 	t.Setenv("NOTIFICATION_URL", "http://notify")
 	t.Setenv("PLAYGROUND_TOKEN", "test")
+	t.Setenv("PLAYGROUND_POSTGRES_URL", "")
 	for _, raw := range []string{"", "300ms", "3s"} {
 		t.Setenv("BANK_TIMEOUT", raw)
 		handler, err := newHandler()
@@ -48,6 +49,33 @@ func TestHandlerConfiguration(t *testing.T) {
 	if _, err := newHandler(); err == nil || strings.Contains(err.Error(), "invalid-secret") {
 		t.Error("expected sanitized NOTIFICATION_URL error")
 	}
+}
+
+func TestPostgresConfiguration(t *testing.T) {
+	t.Setenv("CUSTOMER_URL", "http://customer")
+	t.Setenv("BANK_URL", "http://bank")
+	t.Setenv("BANK_TIMEOUT", "")
+	t.Setenv("NOTIFICATION_URL", "")
+	t.Setenv("PLAYGROUND_TOKEN", "test")
+	for _, raw := range []string{
+		"https://writer:invalid-secret@db/payments",
+		"postgres://writer:invalid-secret@/payments",
+		"postgres://writer:invalid-secret@db",
+		"postgres://writer:invalid-secret@db/payments?sslmode=invalid",
+		"postgres://writer:invalid-secret%ZZ@db/payments",
+	} {
+		t.Setenv("PLAYGROUND_POSTGRES_URL", raw)
+		if _, err := newHandler(); err == nil || !strings.Contains(err.Error(), "PLAYGROUND_POSTGRES_URL") ||
+			strings.Contains(err.Error(), "invalid-secret") {
+			t.Fatal("expected a redacted PostgreSQL configuration error")
+		}
+	}
+	t.Setenv("PLAYGROUND_POSTGRES_URL", "postgresql://writer:invalid-secret@db/payments?sslmode=disable")
+	api, err := newHandler()
+	if err != nil {
+		t.Fatal("expected configuration without opening a database connection")
+	}
+	api.Close()
 }
 
 func TestServe(t *testing.T) {

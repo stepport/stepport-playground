@@ -14,7 +14,10 @@ Registre os dois commits nas notas da versão.
 
 Na raiz do repositório, use Git, Python 3.12 e Docker Compose v2.
 Aqui `v0.1.0` é um exemplo. O teste dispensa conta no registro e tag Git.
-Para um build offline, mantenha em cache as imagens fixadas da base Go e do WireMock.
+Para verificações offline, mantenha em cache as imagens fixadas da base Go e do
+WireMock, os módulos Go locais e os módulos em cache no BuildKit para esta
+revisão. Execute as verificações uma vez com acesso à rede para preencher os
+caches de Go e Docker. Essas verificações dispensam PostgreSQL.
 
 ```sh
 go test -race ./...

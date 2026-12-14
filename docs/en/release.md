@@ -13,7 +13,9 @@ pinned revision. Record both commits in the release notes.
 
 Use Git, Python 3.12 and Docker Compose v2 from the repository root.
 Here `v0.1.0` is an example. No registry account or Git tag is needed.
-For an offline build, cache the pinned Go base image and WireMock first.
+For offline checks, cache the pinned Go base and WireMock images, the local Go
+modules and the BuildKit Go module cache for this revision. Run the
+checks once online to populate both caches. These checks run without PostgreSQL.
 
 ```sh
 go test -race ./...
