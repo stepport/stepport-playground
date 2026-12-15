@@ -3,7 +3,8 @@
 
 Try a payment against a Go service and two independent WireMock instances.
 Use synthetic data only. Payments live in memory for the life of one server.
-You can also [record each creation in PostgreSQL](postgresql.md#overview).
+You can also [record each creation in PostgreSQL](postgresql.md#overview)
+or [check the payment ID and key expiry in Redis](redis.md#overview).
 The service has no dependency on StepPort.
 
 See [versioned builds and rollback](release.md) for image checks.
@@ -132,7 +133,7 @@ Use customer `22222222-2222-4222-8222-222222222222` to exhaust both attempts.
 | 422 | `CUSTOMER_NOT_FOUND` | Customer returned 404. No bank call |
 | 502 | `INVALID_CUSTOMER_RESPONSE`, `INVALID_BANK_RESPONSE` | Unavailable dependency, unexpected status or invalid body |
 | 503 | `CUSTOMER_UNAVAILABLE` | Customer returned 503 twice. No bank call |
-| 503 | `PAYMENT_STORAGE_UNAVAILABLE` | PostgreSQL write unconfirmed after the bank call. [Check the outcome](postgresql.md#failures) |
+| 503 | `PAYMENT_STORAGE_UNAVAILABLE` | Unconfirmed [PostgreSQL](postgresql.md#failures) or [Redis](redis.md#failures) write after the bank call |
 | 504 | `CUSTOMER_TIMEOUT`, `BANK_TIMEOUT` | Dependency deadline exceeded |
 
 <a id="notifications"></a>
@@ -166,9 +167,10 @@ workers to stop.
 
 Use Go 1.26 and two compatible HTTP services. To reuse the bundled mocks,
 stop the previous stack with `docker compose down`, then run
-`docker compose up --wait customer bank`. The optional settings are
-`LISTEN_ADDR`, `BANK_TIMEOUT`, `NOTIFICATION_URL` (notification base URL) and
-[`PLAYGROUND_POSTGRES_URL`](postgresql.md#configuration) (creation records).
+`docker compose up --wait customer bank`. Optional settings include
+`LISTEN_ADDR`, `BANK_TIMEOUT` and `NOTIFICATION_URL` (notification base URL).
+To test storage, choose either [`PLAYGROUND_POSTGRES_URL`](postgresql.md#configuration)
+or the [Redis settings](redis.md#configuration).
 Keep the service on a trusted test network.
 
 ```sh

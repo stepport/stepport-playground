@@ -3,7 +3,8 @@
 
 Teste um pagamento com um serviço Go e duas instâncias independentes do WireMock.
 Use apenas dados sintéticos. Os pagamentos ficam na memória durante a execução
-de cada servidor. Você também pode [registrar cada criação no PostgreSQL](postgresql.md#overview).
+de cada servidor. Você também pode [registrar cada criação no PostgreSQL](postgresql.md#overview)
+ou [verificar o ID de um pagamento e a expiração da chave no Redis](redis.md#overview).
 O serviço não depende do StepPort.
 
 Veja como [verificar imagens versionadas e restaurar uma versão anterior](release.md).
@@ -138,7 +139,7 @@ para esgotar as duas tentativas.
 | 422 | `CUSTOMER_NOT_FOUND` | O serviço de clientes retornou 404. O banco não foi chamado |
 | 502 | `INVALID_CUSTOMER_RESPONSE`, `INVALID_BANK_RESPONSE` | Dependência indisponível, status inesperado ou corpo inválido |
 | 503 | `CUSTOMER_UNAVAILABLE` | O serviço de clientes retornou 503 duas vezes. O banco não foi chamado |
-| 503 | `PAYMENT_STORAGE_UNAVAILABLE` | Gravação no PostgreSQL sem confirmação após a chamada ao banco. [Confira o resultado](postgresql.md#failures) |
+| 503 | `PAYMENT_STORAGE_UNAVAILABLE` | Gravação no [PostgreSQL](postgresql.md#failures) ou no [Redis](redis.md#failures) sem confirmação após a chamada ao banco |
 | 504 | `CUSTOMER_TIMEOUT`, `BANK_TIMEOUT` | Prazo da dependência esgotado |
 
 <a id="notifications"></a>
@@ -172,9 +173,10 @@ pendentes e aguarda o término das tarefas.
 
 Use Go 1.26 e dois serviços HTTP compatíveis. Para reutilizar os mocks
 incluídos, pare o ambiente anterior com `docker compose down` e execute
-`docker compose up --wait customer bank`. As configurações opcionais são
-`LISTEN_ADDR`, `BANK_TIMEOUT`, `NOTIFICATION_URL` (URL base das notificações) e
-[`PLAYGROUND_POSTGRES_URL`](postgresql.md#configuration) (registros de criação).
+`docker compose up --wait customer bank`. As configurações opcionais incluem
+`LISTEN_ADDR`, `BANK_TIMEOUT` e `NOTIFICATION_URL` (URL base das notificações).
+Para testar a gravação, escolha entre [`PLAYGROUND_POSTGRES_URL`](postgresql.md#configuration)
+e as [configurações do Redis](redis.md#configuration).
 Mantenha o serviço em uma rede de testes confiável.
 
 ```sh

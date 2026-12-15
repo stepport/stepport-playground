@@ -35,6 +35,7 @@ go build ./...
 go test -race -cover ./...
 python3 scripts/smoke.py
 python3 -B scripts/postgresql.py
+python3 -B scripts/redis_replay.py
 python3 -B scripts/build_image.py v0.1.0 --revision "$(git rev-parse HEAD)"
 python3 -B -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/check_docs.py --base origin/main
