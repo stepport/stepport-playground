@@ -1,0 +1,24 @@
+services:
+  redis:
+    build: ./redis
+    environment:
+      PLAYGROUND_REDIS_RUN_ID: ${PLAYGROUND_REDIS_RUN_ID:?Set a fresh lowercase run UUID}
+      PLAYGROUND_REDIS_WRITER_PASSWORD: ${PLAYGROUND_REDIS_WRITER_PASSWORD:?Set a disposable hex writer password}
+      PLAYGROUND_REDIS_READER_PASSWORD: ${PLAYGROUND_REDIS_READER_PASSWORD:?Set a disposable hex reader password}
+      PLAYGROUND_REDIS_FIXTURE_PASSWORD: ${PLAYGROUND_REDIS_FIXTURE_PASSWORD:?Set a disposable hex fixture password}
+    tmpfs:
+      # The pinned Alpine image runs as redis (999:1000).
+      - /data:uid=999,gid=1000,mode=0700
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$PLAYGROUND_REDIS_FIXTURE_PASSWORD" redis-cli --user fixture ping | grep -qx PONG']
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  playground:
+    environment:
+      PLAYGROUND_REDIS_ADDR: redis:6379
+      PLAYGROUND_REDIS_RUN_ID: ${PLAYGROUND_REDIS_RUN_ID:?Set a fresh lowercase run UUID}
+      PLAYGROUND_REDIS_WRITER_PASSWORD: ${PLAYGROUND_REDIS_WRITER_PASSWORD:?Set a disposable hex writer password}
+    depends_on:
+      redis:
+        condition: service_healthy

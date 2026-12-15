@@ -20,12 +20,13 @@ const maxBody = 64 << 10
 const defaultTimeout = 500 * time.Millisecond
 
 // Config sets dependency URLs and caller credentials. A zero BankTimeout uses 500 ms.
-// An empty PostgresURL keeps payment creation entirely in memory.
+// Leave both optional stores unset for in-memory payments.
 type Config struct {
-	CustomerURL, BankURL, NotificationURL string
-	PostgresURL                           string
-	Token                                 string
-	BankTimeout                           time.Duration
+	CustomerURL, BankURL, NotificationURL      string
+	PostgresURL                                string
+	RedisAddr, RedisRunID, RedisWriterPassword string
+	Token                                      string
+	BankTimeout                                time.Duration
 }
 
 // Handler serves payments and owns their state and notification workers.
@@ -36,6 +37,7 @@ type Handler struct {
 	token                string
 	bankTimeout          time.Duration
 	insertCreation       func(context.Context, payment) error
+	writeReplay          func(ctx context.Context, key, paymentID string) error
 	notifications        notifier
 }
 
@@ -69,6 +71,16 @@ func New(cfg Config) (*Handler, error) {
 		bankURL:     strings.TrimRight(cfg.BankURL, "/"),
 		bankTimeout: cfg.BankTimeout,
 		token:       cfg.Token,
+	}
+	if cfg.RedisAddr != "" || cfg.RedisRunID != "" || cfg.RedisWriterPassword != "" {
+		if cfg.PostgresURL != "" {
+			return nil, errors.New("choose either Redis or PostgreSQL for this run")
+		}
+		write, err := redisWriter(cfg.RedisAddr, cfg.RedisRunID, cfg.RedisWriterPassword)
+		if err != nil {
+			return nil, err
+		}
+		s.writeReplay = write
 	}
 	if cfg.PostgresURL != "" {
 		insert, err := postgresWriter(cfg.PostgresURL)
@@ -163,7 +175,7 @@ func (s *Handler) create(w http.ResponseWriter, r *http.Request) {
 	key := r.Header.Get("Idempotency-Key")
 	ctx, trace := r.Context(), r.Header.Get(correlation)
 	if key == "" {
-		result, _ := s.authorize(ctx, trace, input)
+		result, _ := s.authorize(ctx, trace, key, input)
 		result.write(w)
 		return
 	}
@@ -181,7 +193,7 @@ func (s *Handler) create(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	result, bankCalled := s.authorize(ctx, trace, input)
+	result, bankCalled := s.authorize(ctx, trace, key, input)
 	s.payments.complete(key, entry, result, bankCalled)
 	result.write(w)
 }
@@ -202,7 +214,7 @@ func (c creation) write(w http.ResponseWriter) {
 }
 
 // Once the bank is contacted even a timeout may represent a charge.
-func (s *Handler) authorize(ctx context.Context, trace string, input request) (result creation, bankCalled bool) {
+func (s *Handler) authorize(ctx context.Context, trace, key string, input request) (result creation, bankCalled bool) {
 	var customer struct {
 		ID string `json:"id"`
 	}
@@ -229,12 +241,17 @@ func (s *Handler) authorize(ctx context.Context, trace string, input request) (r
 		return dependencyError("BANK", err), true
 	}
 	p := newPayment(input, bank.Decision)
-	if s.insertCreation != nil {
-		// Keep the key reserved until commit. Even a lost acknowledgement
+	if s.insertCreation != nil || (key != "" && s.writeReplay != nil) {
+		// Keep the key reserved until confirmation. Even a lost acknowledgement
 		// must leave a final result so a replay cannot charge again.
 		writeCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
 		defer cancel()
-		if err := s.insertCreation(writeCtx, p); err != nil {
+		if s.insertCreation != nil {
+			err = s.insertCreation(writeCtx, p)
+		} else {
+			err = s.writeReplay(writeCtx, key, p.ID)
+		}
+		if err != nil {
 			return creation{status: http.StatusServiceUnavailable, code: "PAYMENT_STORAGE_UNAVAILABLE"}, true
 		}
 	}

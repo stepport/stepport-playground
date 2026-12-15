@@ -24,12 +24,22 @@ func TestHealthcheck(t *testing.T) {
 	}
 }
 
-func TestHandlerConfiguration(t *testing.T) {
+func configureTest(t *testing.T) {
+	t.Helper()
 	t.Setenv("CUSTOMER_URL", "http://customer")
 	t.Setenv("BANK_URL", "http://bank")
-	t.Setenv("NOTIFICATION_URL", "http://notify")
+	t.Setenv("BANK_TIMEOUT", "")
+	t.Setenv("NOTIFICATION_URL", "")
 	t.Setenv("PLAYGROUND_TOKEN", "test")
 	t.Setenv("PLAYGROUND_POSTGRES_URL", "")
+	t.Setenv("PLAYGROUND_REDIS_ADDR", "")
+	t.Setenv("PLAYGROUND_REDIS_RUN_ID", "")
+	t.Setenv("PLAYGROUND_REDIS_WRITER_PASSWORD", "")
+}
+
+func TestHandlerConfiguration(t *testing.T) {
+	configureTest(t)
+	t.Setenv("NOTIFICATION_URL", "http://notify")
 	for _, raw := range []string{"", "300ms", "3s"} {
 		t.Setenv("BANK_TIMEOUT", raw)
 		handler, err := newHandler()
@@ -52,11 +62,7 @@ func TestHandlerConfiguration(t *testing.T) {
 }
 
 func TestPostgresConfiguration(t *testing.T) {
-	t.Setenv("CUSTOMER_URL", "http://customer")
-	t.Setenv("BANK_URL", "http://bank")
-	t.Setenv("BANK_TIMEOUT", "")
-	t.Setenv("NOTIFICATION_URL", "")
-	t.Setenv("PLAYGROUND_TOKEN", "test")
+	configureTest(t)
 	for _, raw := range []string{
 		"https://writer:invalid-secret@db/payments",
 		"postgres://writer:invalid-secret@/payments",
@@ -76,6 +82,35 @@ func TestPostgresConfiguration(t *testing.T) {
 		t.Fatal("expected configuration without opening a database connection")
 	}
 	api.Close()
+}
+
+func TestRedisConfiguration(t *testing.T) {
+	configureTest(t)
+	t.Setenv("PLAYGROUND_REDIS_ADDR", "redis:6379")
+	t.Setenv("PLAYGROUND_REDIS_RUN_ID", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+	password := strings.Repeat("ab", 16)
+	t.Setenv("PLAYGROUND_REDIS_WRITER_PASSWORD", password)
+	api, err := newHandler()
+	if err != nil {
+		t.Fatal("expected configuration without opening a Redis connection")
+	}
+	api.Close()
+	for name, invalid := range map[string][]string{
+		"PLAYGROUND_REDIS_ADDR":            {"", ":6379", "redis:0", "redis:65536", "redis://invalid-secret@host:6379"},
+		"PLAYGROUND_REDIS_RUN_ID":          {"", "invalid-secret", "*", "AAAAAAAA-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
+		"PLAYGROUND_REDIS_WRITER_PASSWORD": {"", "invalid-secret", strings.Repeat("a", 65)},
+		"PLAYGROUND_POSTGRES_URL":          {"postgres://writer:invalid-secret@db/payments"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, value := range invalid {
+				t.Setenv(name, value)
+				if _, err := newHandler(); err == nil || strings.Contains(err.Error(), "invalid-secret") ||
+					strings.Contains(err.Error(), password) {
+					t.Fatal("expected a redacted configuration error")
+				}
+			}
+		})
+	}
 }
 
 func TestServe(t *testing.T) {
