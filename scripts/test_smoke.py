@@ -63,7 +63,9 @@ class SmokeHistoryTest(unittest.TestCase):
     def test_wrong_bank_request(self):
         self.assertEqual(smoke.check_history("bank", journal(self.charge), self.bank), ["charge"])
         for changed in [{"method": "PUT"}, {"url": "/authorizations?unexpected=true"},
-                        {"body": json.dumps(dict(self.body, amount=1251))}]:
+                        {"body": json.dumps(dict(self.body, amount=1251))},
+                        {"body": json.dumps(dict(self.body, amount=1250.0))},
+                        {"body": '{"amount":9999,' + json.dumps(self.body)[1:]}]:
             request = dict(self.charge["request"], **changed)
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 smoke.check_history("bank", journal(dict(self.charge, request=request)), self.bank)

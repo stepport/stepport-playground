@@ -24,6 +24,13 @@ class Call(NamedTuple):
     body: dict | None = None
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate JSON field")
+    return fields
+
+
 def check_history(service, journal, expected):
     """Check the entire unfiltered journal, including calls that missed a mapping."""
     events = journal["requests"]
@@ -56,9 +63,14 @@ def check_history(service, journal, expected):
         if want.body is None:
             if request.get("body"):
                 raise ValueError(f"{where}: unexpected request body")
-        elif (headers.get("content-type") != "application/json"
-              or json.loads(request["body"]) != want.body):
-            raise ValueError(f"{where}: unexpected JSON request")
+        else:
+            try:
+                body = json.loads(request["body"], object_pairs_hook=unique_fields)
+            except (TypeError, ValueError):
+                raise ValueError(f"{where}: invalid JSON request") from None
+            if (headers.get("content-type") != "application/json" or body != want.body
+                    or ("amount" in want.body and type(body["amount"]) is not int)):
+                raise ValueError(f"{where}: unexpected JSON request")
     return ids
 
 

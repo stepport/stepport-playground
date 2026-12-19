@@ -58,7 +58,8 @@ mesmo registro. O serviço gera um UUID de pagamento diferente a cada criação.
 }
 ```
 
-Altere o valor para `9999` para registrar uma recusa (201, `DECLINED`).
+Para o cliente deste exemplo, altere o valor para `9999` para registrar
+uma recusa (201, `DECLINED`).
 Teste um valor zero para obter `400 {"code":"INVALID_AMOUNT"}`.
 Nenhuma dependência recebe a requisição inválida.
 

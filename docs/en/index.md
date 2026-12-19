@@ -57,7 +57,8 @@ record. The service generates a different payment UUID for each creation.
 }
 ```
 
-Change the amount to `9999` for a recorded decline (201, `DECLINED`).
+For the customer in this example, change the amount to `9999` for a
+recorded decline (201, `DECLINED`).
 Try a zero amount for `400 {"code":"INVALID_AMOUNT"}`. Neither dependency
 receives the invalid request.
 
