@@ -110,6 +110,40 @@ inspect the response header directly. A browser may decline to store the cookie.
 `POST /test/xml` echoes one `application/xml` document up to 64 KiB.
 XML directives including DTDs are rejected.
 
+<a id="receipt"></a>
+## Measure receipt delivery
+
+`GET /test/receipt/{profile}` serves a synthetic receipt with status 200 and
+`Content-Type: text/plain; charset=utf-8`. Use the bearer token and
+`X-Correlation-ID` from [creation](#payment). The response echoes the
+correlation ID. You can try this route without creating a payment.
+
+| Profile | Body | Bytes | Content-Length | Delivery |
+|---|---|---:|---|---|
+| `fixed` | `PAID` | 4 | 4 | One write |
+| `empty` | Empty | 0 | 0 | Headers only |
+| `utf8` | `café` | 5 | 5 | Ends with bytes `c3 a9` |
+| `slow-headers` | `PAID` | 4 | 4 | Wait 400 ms before sending headers |
+| `slow-body` | `PAID` | 4 | 4 | Flush headers, then wait 400 ms before the first body byte |
+| `streamed` | `PAID` | 4 | Absent | Flush `PA`, wait 400 ms, then write `ID` |
+
+Bodies have no trailing newline. Count payload bytes only, excluding HTTP
+framing. A flush does not guarantee a separate client read. The delay is a
+server timer and client measurements also include scheduling and transport.
+An unknown profile or a query string returns 400 with `INVALID_REQUEST`.
+The server stops the timer on disconnect. The route has no persistent
+state and never calls customer, bank or notification services.
+
+```sh
+curl --no-buffer -i "$base/test/receipt/streamed" -H "$auth" -H "$trace"
+python3 -B scripts/smoke.py
+```
+
+The [Compose smoke test](../../scripts/smoke.py) checks each body and
+declared length, observes at least 200 ms of each pause on loopback and
+checks all three mock journals before creating payments. It removes its
+own stack on exit. [Pin the full tested commit](#isolation) when sharing results.
+
 <a id="contract"></a>
 ## HTTP contract
 

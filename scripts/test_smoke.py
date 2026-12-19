@@ -1,9 +1,54 @@
-"""Exercise the smoke verifier with synthetic WireMock journals, without Docker."""
+"""Exercise receipt and WireMock checks without Docker."""
 
+import io
 import json
 import unittest
+from unittest.mock import Mock, patch
 
 import smoke
+
+
+class SmokeReceiptTest(unittest.TestCase):
+    def check(self, *, corrupt=None, declare_stream=False, skip_delay=None):
+        clock = 0.0
+
+        def reply(req, timeout):
+            nonlocal clock
+            profile = req.selector.rsplit("/", 1)[1]
+            if profile == "slow-headers" and profile != skip_delay:
+                clock += 0.4
+            body = {"empty": b"", "utf8": "café".encode()}.get(profile, b"PAID")
+            response = io.BytesIO(b"FAIL" if profile == corrupt else body)
+            response.status = 200
+            response.headers = {
+                "Content-Type": "text/plain; charset=utf-8",
+                "X-Correlation-ID": req.get_header("X-correlation-id"),
+            }
+            if profile != "streamed" or declare_stream:
+                response.headers["Content-Length"] = str(len(body))
+
+            def read(n):
+                nonlocal clock
+                if profile != skip_delay and ((profile == "slow-body" and response.tell() == 0)
+                                              or (profile == "streamed" and response.tell() > 0)):
+                    clock += 0.4
+                return io.BytesIO.read(response, n)
+
+            response.read = read
+            return response
+
+        with patch("smoke.time.monotonic", side_effect=lambda: clock):
+            smoke.check_receipts(Mock(open=reply), "http://localhost", "test-token")
+
+    def test_delivery(self):
+        self.check()
+        with self.assertRaisesRegex(ValueError, "4 specific bytes"):
+            self.check(corrupt="fixed")
+        with self.assertRaisesRegex(ValueError, "streamed receipt status or headers"):
+            self.check(declare_stream=True)
+        for profile in ("slow-headers", "slow-body", "streamed"):
+            with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, "Missing pause"):
+                self.check(skip_delay=profile)
 
 
 def event(event_id, method, path, status, body=None):
