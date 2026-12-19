@@ -5,6 +5,8 @@ services:
       - "127.0.0.1:${CUSTOMER_PORT:-9091}:8080"
     volumes:
       - ./wiremock/customer.json:/home/wiremock/mappings/customer.json:ro
+      - ./wiremock/recovery.json:/home/wiremock/mappings/recovery.json:ro
+      - ./wiremock/missing.json:/home/wiremock/mappings/missing.json:ro
       - ./wiremock/unavailable.json:/home/wiremock/mappings/unavailable.json:ro
   bank:
     extends: {file: compose.wiremock.yaml, service: wiremock}
@@ -12,6 +14,7 @@ services:
       - "127.0.0.1:${BANK_PORT:-9092}:8080"
     volumes:
       - ./wiremock/authorization.json:/home/wiremock/mappings/authorization.json:ro
+      - ./wiremock/recovered-authorization.json:/home/wiremock/mappings/recovered-authorization.json:ro
       - ./wiremock/decline.json:/home/wiremock/mappings/decline.json:ro
   playground:
     build: .

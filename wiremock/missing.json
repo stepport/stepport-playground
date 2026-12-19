@@ -1,0 +1,5 @@
+{
+  "priority": 10,
+  "request": {"method": "GET", "url": "/customers/44444444-4444-4444-8444-444444444444"},
+  "response": {"status": 404}
+}

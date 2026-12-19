@@ -58,7 +58,8 @@ mesmo registro. O serviço gera um UUID de pagamento diferente a cada criação.
 }
 ```
 
-Altere o valor para `9999` para registrar uma recusa (201, `DECLINED`).
+Para o cliente deste exemplo, altere o valor para `9999` para registrar
+uma recusa (201, `DECLINED`).
 Teste um valor zero para obter `400 {"code":"INVALID_AMOUNT"}`.
 Nenhuma dependência recebe a requisição inválida.
 
@@ -141,6 +142,39 @@ para esgotar as duas tentativas.
 | 503 | `CUSTOMER_UNAVAILABLE` | O serviço de clientes retornou 503 duas vezes. O banco não foi chamado |
 | 503 | `PAYMENT_STORAGE_UNAVAILABLE` | Gravação no [PostgreSQL](postgresql.md#failures) ou no [Redis](redis.md#failures) sem confirmação após a chamada ao banco |
 | 504 | `CUSTOMER_TIMEOUT`, `BANK_TIMEOUT` | Prazo da dependência esgotado |
+
+<a id="recovery"></a>
+## Reproduza a recuperação do serviço de clientes
+
+Execute o [teste de fumaça](../../scripts/smoke.py) na raiz do repositório
+para reproduzir o P10 com Docker Compose e Python, sem depender do StepPort.
+
+```sh
+python3 -B scripts/smoke.py
+```
+
+Para o cliente `33333333-3333-4333-8333-333333333333`, a primeira chamada
+`GET /customers/{customerId}` retorna 503. A segunda retorna 200.
+O [cenário do WireMock](../../wiremock/recovery.json) mantém o cliente
+disponível nas consultas seguintes da mesma instância. O banco recebe um
+único `POST /authorizations` de 1250 centavos em BRL. As duas consultas e a
+chamada ao banco levam o ID de correlação original. Nenhuma dependência
+pode receber `Authorization` ou `Idempotency-Key`.
+
+O teste repete o pagamento com a mesma chave e um novo ID de correlação.
+Espera um único pagamento armazenado, o corpo original da resposta 201,
+históricos de cliente e banco inalterados e uma notificação desse pagamento
+em uma janela de dois segundos. Verifica o histórico completo de cada mock
+na ordem registrada por ele, inclusive os status configurados e registrados.
+Uma requisição extra ou sem correspondência causa falha. O cliente ausente
+`44444444-4444-4444-8444-444444444444` tem mapeamento 404 explícito para que
+uma rota incorreta não passe por uma consulta válida.
+
+Cada execução inicia um novo projeto Compose com notificações ativadas e
+remove apenas esse projeto ao terminar. Repita o comando para obter um novo
+503. Ao compartilhar os resultados, registre o SHA completo do commit após
+o merge que passou no [build isolado](#isolation) para que os consumidores
+possam fixar essa revisão.
 
 <a id="notifications"></a>
 ## Teste notificações assíncronas
