@@ -6,10 +6,60 @@ import os
 import subprocess
 import time
 import uuid
+from typing import NamedTuple
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 CUSTOMER = "11111111-1111-4111-8111-111111111111"
+UNAVAILABLE = "22222222-2222-4222-8222-222222222222"
+RECOVERING = "33333333-3333-4333-8333-333333333333"
+MISSING = "44444444-4444-4444-8444-444444444444"
+
+
+class Call(NamedTuple):
+    method: str
+    path: str
+    status: int
+    trace: str
+    body: dict | None = None
+
+
+def check_history(service, journal, expected):
+    """Check the entire unfiltered journal, including calls that missed a mapping."""
+    events = journal["requests"]
+    if journal.get("requestJournalDisabled") or journal["meta"]["total"] != len(events):
+        raise ValueError(f"Incomplete {service} journal")
+    if len(events) != len(expected):
+        raise ValueError(f"{service} received {len(events)} calls, expected {len(expected)}")
+
+    # WireMock lists the newest event first. Compare order within one provider only.
+    ids = []
+    for index, (event, want) in enumerate(zip(reversed(events), expected), 1):
+        where = f"{service} call {index}"
+        if not event.get("id") or event["id"] in ids:
+            raise ValueError(f"{where}: missing or duplicate event ID")
+        ids.append(event["id"])
+        if event.get("wasMatched") is not True or not (event.get("stubMapping") or {}).get("id"):
+            raise ValueError(f"{where}: unmatched request")
+        if (event["responseDefinition"]["status"] != want.status
+                or event["response"]["status"] != want.status):
+            raise ValueError(f"{where}: expected status {want.status}")
+        request = event["request"]
+        if request["method"] != want.method or request["url"] != want.path:
+            raise ValueError(f"{where}: unexpected method or path")
+        headers = {name.lower(): value for name, value in request["headers"].items()}
+        if "authorization" in headers or "idempotency-key" in headers:
+            raise ValueError(f"{where}: forwarded private header")
+        if (len(headers) != len(request["headers"])
+                or headers.get("x-correlation-id") != want.trace):
+            raise ValueError(f"{where}: unexpected correlation ID or ambiguous headers")
+        if want.body is None:
+            if request.get("body"):
+                raise ValueError(f"{where}: unexpected request body")
+        elif (headers.get("content-type") != "application/json"
+              or json.loads(request["body"]) != want.body):
+            raise ValueError(f"{where}: unexpected JSON request")
+    return ids
 
 
 def run(*, directory=None, image=None, expected_id=None):
@@ -75,27 +125,51 @@ def verify(urls, token):
                 return None
             return json.load(response)
 
+    expected = {"customer": [], "bank": [], "notification": []}
+
+    def history(service):
+        return check_history(service, send("/__admin/requests", 200, service=service), expected[service])
+
     if send("/health", 200) != {"status": "UP"}:
         raise ValueError("Unexpected health response")
 
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
-    for amount, decision in [(1250, "AUTHORIZED"), (9999, "DECLINED")]:
-        headers["X-Correlation-ID"] = str(uuid.uuid4())
-        body = {"customerId": CUSTOMER, "amount": amount, "currency": "BRL"}
+    for customer, amount, decision, lookups in [
+        (RECOVERING, 1250, "AUTHORIZED", [503, 200]),
+        (CUSTOMER, 1250, "AUTHORIZED", [200]),
+        (CUSTOMER, 9999, "DECLINED", [200]),
+    ]:
+        trace = headers["X-Correlation-ID"] = str(uuid.uuid4())
+        body = {"customerId": customer, "amount": amount, "currency": "BRL"}
         keyed = {**headers, "Idempotency-Key": str(uuid.uuid4())}
         payment = send("/payments", 201, keyed, body)
-        if send("/payments", 201, keyed, body) != payment:
-            raise ValueError("Replay changed the original payment")
         key = str(uuid.UUID(payment["id"]))
         if payment != dict(body, id=key, status=decision):
             raise ValueError(f"Unexpected {decision} payment")
+        for status in lookups:
+            expected["customer"].append(Call("GET", "/customers/" + customer, status, trace))
+        expected["bank"].append(Call("POST", "/authorizations", 200, trace, body))
+        if decision == "AUTHORIZED":
+            expected["notification"].append(Call("POST", "/notifications", 204, trace, {"paymentId": key}))
+
+        before = history("customer"), history("bank")
+        keyed["X-Correlation-ID"] = str(uuid.uuid4())
+        if send("/payments", 201, keyed, body) != payment:
+            raise ValueError("Replay changed the original payment")
+        if (history("customer"), history("bank")) != before:
+            raise ValueError("Replay replaced customer or bank events")
         if send("/payments/" + key, 200, headers) != payment:
             raise ValueError("Stored payment differs from response")
 
-        if decision == "AUTHORIZED":
+        if customer == RECOVERING:
+            # The disposable journals retain all calls. Read after the full window
+            # before starting another authorization that can send a notification.
+            time.sleep(2)
+            history("notification")
+            if send(f"/payments?customerId={customer}", 200, headers) != [payment]:
+                raise ValueError("Expected one recovered payment after replay")
+        elif decision == "AUTHORIZED":
             selected = "/payments/" + key
-            authorized_id = key
-            trace = headers["X-Correlation-ID"]
 
     listing = send(f"/payments?customerId={CUSTOMER}&status=DECLINED&status=AUTHORIZED", 200, headers)
     if sorted(p["status"] for p in listing) != ["AUTHORIZED", "DECLINED"]:
@@ -111,41 +185,20 @@ def verify(urls, token):
     if send(selected, 404, headers)["code"] != "PAYMENT_NOT_FOUND":
         raise ValueError("Removed payment is still available")
 
-    missing = dict(body, customerId=str(uuid.uuid4()))
-    headers["X-Correlation-ID"] = str(uuid.uuid4())
-    if send("/payments", 422, headers, missing) != {"code": "CUSTOMER_NOT_FOUND"}:
-        raise ValueError("Unexpected unknown customer response")
+    for customer, result, code, lookups in [
+        (MISSING, 422, "CUSTOMER_NOT_FOUND", [404]),
+        (UNAVAILABLE, 503, "CUSTOMER_UNAVAILABLE", [503, 503]),
+    ]:
+        trace = headers["X-Correlation-ID"] = str(uuid.uuid4())
+        if send("/payments", result, headers, dict(body, customerId=customer)) != {"code": code}:
+            raise ValueError(f"Expected {code}")
+        for status in lookups:
+            expected["customer"].append(Call("GET", "/customers/" + customer, status, trace))
 
-    unavailable = dict(body, customerId="22222222-2222-4222-8222-222222222222")
-    if send("/payments", 503, headers, unavailable) != {"code": "CUSTOMER_UNAVAILABLE"}:
-        raise ValueError("Unexpected customer retry result")
-
-    for service, count in [("customer", 5), ("bank", 2)]:
-        calls = send("/__admin/requests", 200, service=service)["requests"]
-        if len(calls) != count:
-            raise ValueError(f"{service} received {len(calls)} calls, expected {count}")
-        if service == "bank" and any(
-            json.loads(call["request"]["body"])["customerId"] != CUSTOMER for call in calls
-        ):
-            raise ValueError("Unknown customer reached the bank")
-    # Observe the whole window to catch late deliveries after replay or decline.
-    deadline = time.monotonic() + 2
-    while True:
-        calls = send("/__admin/requests", 200, service="notification")["requests"]
-        if len(calls) > 1:
-            raise ValueError("Unexpected duplicate or forbidden notification")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        time.sleep(min(remaining, 0.1))
-    if len(calls) != 1:
-        raise ValueError("Missing authorization notification")
-    notice = calls[0]["request"]
-    headers = {k.lower(): v for k, v in notice["headers"].items()}
-    if (notice["method"] != "POST" or notice["url"] != "/notifications"
-            or json.loads(notice["body"]) != {"paymentId": authorized_id}
-            or headers.get("x-correlation-id") != trace or "authorization" in headers):
-        raise ValueError("Unexpected notification request")
+    # Include late duplicate deliveries and any traffic from forbidden calls.
+    time.sleep(2)
+    for service in expected:
+        history(service)
     print("Passed payments, replay, lifecycle, retries, notification and forbidden call checks.")
 
 

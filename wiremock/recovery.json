@@ -1,0 +1,23 @@
+{
+  "mappings": [
+    {
+      "priority": 10,
+      "scenarioName": "playground-customer-recovery",
+      "requiredScenarioState": "Started",
+      "newScenarioState": "Available",
+      "request": {"method": "GET", "url": "/customers/33333333-3333-4333-8333-333333333333"},
+      "response": {"status": 503}
+    },
+    {
+      "priority": 10,
+      "scenarioName": "playground-customer-recovery",
+      "requiredScenarioState": "Available",
+      "request": {"method": "GET", "url": "/customers/33333333-3333-4333-8333-333333333333"},
+      "response": {
+        "status": 200,
+        "headers": {"Content-Type": "application/json"},
+        "jsonBody": {"id": "33333333-3333-4333-8333-333333333333"}
+      }
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "priority": 10,
+  "request": {
+    "method": "POST",
+    "url": "/authorizations",
+    "bodyPatterns": [
+      {"matchesJsonPath": {"expression": "$.customerId", "equalTo": "33333333-3333-4333-8333-333333333333"}}
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": {"Content-Type": "application/json"},
+    "jsonBody": {"decision": "AUTHORIZED"}
+  }
+}

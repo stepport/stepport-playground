@@ -136,6 +136,37 @@ Use customer `22222222-2222-4222-8222-222222222222` to exhaust both attempts.
 | 503 | `PAYMENT_STORAGE_UNAVAILABLE` | Unconfirmed [PostgreSQL](postgresql.md#failures) or [Redis](redis.md#failures) write after the bank call |
 | 504 | `CUSTOMER_TIMEOUT`, `BANK_TIMEOUT` | Dependency deadline exceeded |
 
+<a id="recovery"></a>
+## Reproduce customer recovery
+
+Run the [smoke test](../../scripts/smoke.py) from the repository root to
+reproduce P10 with Docker Compose and Python, independently of StepPort.
+
+```sh
+python3 -B scripts/smoke.py
+```
+
+For customer `33333333-3333-4333-8333-333333333333`, the first
+`GET /customers/{customerId}` returns 503. The retry returns 200.
+The [WireMock scenario](../../wiremock/recovery.json) stays available
+for subsequent lookups in that instance. The bank receives exactly one
+`POST /authorizations` for 1250 centavos in BRL. Both lookups and the bank
+request carry the original correlation ID. Neither `Authorization` nor
+`Idempotency-Key` may reach any dependency.
+
+The test repeats the payment with the same key and a new correlation ID.
+It expects one stored payment, the original 201 body, unchanged customer
+and bank journals and one notification for that payment over a two-second
+window. It checks the complete history of each mock in that mock's order,
+including the configured and recorded statuses. An extra or unmatched
+request fails the test. The missing customer `44444444-4444-4444-8444-444444444444`
+has an explicit 404 mapping so an accidental route cannot pass as a lookup.
+
+Each run starts a fresh Compose project with notifications enabled and
+removes only that project on exit. Run the same command again for a fresh
+503. When sharing results, record the full merged commit SHA that passed
+the [isolated build](#isolation) so consumers can pin that revision.
+
 <a id="notifications"></a>
 ## Test asynchronous notifications
 
