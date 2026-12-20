@@ -48,6 +48,17 @@ func reportRequest(t *testing.T, api *Handler, method, path string, status int) 
 	return result
 }
 
+// A GET returning the right report could still have started another job.
+func checkReportJobs(t *testing.T, api *Handler, total, active int) {
+	t.Helper()
+	api.reports.mu.Lock()
+	defer api.reports.mu.Unlock()
+	if len(api.reports.jobs) != total || api.reports.active != active {
+		t.Fatalf("expected %d jobs with %d active, got %d with %d active",
+			total, active, len(api.reports.jobs), api.reports.active)
+	}
+}
+
 func TestRedisReportWriteBoundary(t *testing.T) {
 	for _, outcome := range []string{"confirmed", "rejected", "late confirmation", "shutdown"} {
 		t.Run(outcome, func(t *testing.T) {
@@ -80,7 +91,14 @@ func TestRedisReportWriteBoundary(t *testing.T) {
 				pending := reportRequest(t, api, "POST", "/reports?mode=hold", 202)
 				path := "/reports/" + pending.ID
 				api.payments.record(payment{ID: "three"})
+				// Release on the last tick of the hold window. Polls must
+				// neither start a worker nor change the original count.
+				time.Sleep(6*time.Second - time.Nanosecond)
+				if reportRequest(t, api, "GET", path, 200) != pending {
+					t.Fatal("report changed while held")
+				}
 				synctest.Wait()
+				checkReportJobs(t, api, 1, 1)
 				if len(writes) != 0 || pending.Status != "PENDING" || pending.Count != nil {
 					t.Fatal("published before release")
 				}
@@ -94,10 +112,23 @@ func TestRedisReportWriteBoundary(t *testing.T) {
 					t.Fatal("published before confirmation")
 				}
 				reportRequest(t, api, "PUT", path, 409)
+				checkReportJobs(t, api, 1, 1)
 				switch outcome {
 				case "shutdown":
-					api.Close()
-					reportRequest(t, api, "GET", path, 404)
+					held := reportRequest(t, api, "POST", "/reports?mode=hold", 202)
+					auto := reportRequest(t, api, "POST", "/reports", 202)
+					synctest.Wait()
+					checkReportJobs(t, api, 3, 3)
+					started := time.Now()
+					api.StopReports()
+					if time.Since(started) != 0 {
+						t.Fatal("shutdown waited for a timer or writer deadline")
+					}
+					checkReportJobs(t, api, 0, 0)
+					for _, job := range []report{pending, held, auto} {
+						reportRequest(t, api, "GET", "/reports/"+job.ID, 404)
+					}
+					reportRequest(t, api, "POST", "/reports", 503)
 				case "late confirmation":
 					time.Sleep(500 * time.Millisecond)
 				default:
@@ -107,6 +138,9 @@ func TestRedisReportWriteBoundary(t *testing.T) {
 				if outcome != "shutdown" {
 					for range 2 {
 						result := reportRequest(t, api, "GET", path, 200)
+						if result.ID != pending.ID {
+							t.Fatal("poll returned a different job")
+						}
 						if outcome == "confirmed" {
 							if result.Status != "COMPLETED" || result.Count == nil || *result.Count != 2 {
 								t.Fatal("missing confirmed count")
@@ -116,6 +150,7 @@ func TestRedisReportWriteBoundary(t *testing.T) {
 						}
 						reportRequest(t, api, "PUT", path, 409)
 					}
+					checkReportJobs(t, api, 1, 0)
 				}
 				synctest.Wait()
 				if len(writes) != 1 {
@@ -136,17 +171,21 @@ func TestRedisReportSkipsUnsuccessfulJobs(t *testing.T) {
 		}
 		failed := reportRequest(t, api, "POST", "/reports?mode=fail", 202)
 		expired := reportRequest(t, api, "POST", "/reports?mode=hold", 202)
-		time.Sleep(6 * time.Second)
+		time.Sleep(6*time.Second - time.Nanosecond)
+		synctest.Wait()
+		checkReportJobs(t, api, 2, 1)
+		if reportRequest(t, api, "GET", "/reports/"+expired.ID, 200) != expired {
+			t.Fatal("hold ended early")
+		}
+		time.Sleep(time.Nanosecond)
 		synctest.Wait()
 		for _, job := range []report{failed, expired} {
 			path := "/reports/" + job.ID
-			if result := reportRequest(t, api, "GET", path, 200); result.Status != "FAILED" || result.Count != nil {
+			if result := reportRequest(t, api, "GET", path, 200); result.ID != job.ID || result.Status != "FAILED" || result.Count != nil {
 				t.Fatal("expected a failed job without a count")
 			}
 			reportRequest(t, api, "PUT", path, 409)
 		}
-		reportRequest(t, api, "POST", "/reports?mode=hold", 202)
-		reportRequest(t, api, "POST", "/reports", 202)
-		api.Close()
+		checkReportJobs(t, api, 2, 0)
 	})
 }

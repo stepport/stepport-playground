@@ -15,7 +15,7 @@ from smoke import (CUSTOMER, Call, check_history, checked_open, read_object,
 
 TTL_SECONDS = 120
 REQUIRED = {"access", "held", "snapshot", "repeat", "expiry", "automatic",
-            "failed", "collision", "isolation", "unavailable"}
+            "failed", "unreleased", "collision", "isolation", "unavailable"}
 
 
 def run():
@@ -57,7 +57,7 @@ def run():
             raise ValueError("Incomplete Redis report checks")
     finally:
         compose("down", "--volumes", "--rmi", "local", timeout=90)
-    print("Verified Redis report snapshots, expiry, failures and isolation.")
+    print("Verified submission counts 2 and 3, fixed expiry, failed and unreleased reports, and isolation.")
 
 
 def check_access(query, run_id):
@@ -101,8 +101,8 @@ def snapshot(query, key, expected, before, original=None):
     return value, expiry
 
 
-def poll(send, job, expected):
-    deadline = time.monotonic() + 3
+def poll(send, job, expected, *, timeout=3):
+    deadline = time.monotonic() + timeout
     while (remaining := deadline - time.monotonic()) > 0:
         result = send("GET", "/reports/" + job, 200, timeout=remaining)
         remaining = deadline - time.monotonic()
@@ -113,6 +113,21 @@ def poll(send, job, expected):
             return
         time.sleep(min(0.05, remaining))
     raise ValueError("Report did not finish before the deadline")
+
+
+def check_failed_job(send, query, prefix, mode):
+    pending = send("POST", "/reports?mode=" + mode, 202)
+    job = pending["id"]
+    path = "/reports/" + job
+    if mode == "hold":
+        check_result(send("GET", path, 200), pending)
+        missing(query, prefix + job)
+    # Only the service can end this hold. Give its six-second timer
+    # the same three seconds of polling headroom as a released job.
+    poll(send, job, {"id": job, "status": "FAILED"}, timeout=9 if mode == "hold" else 3)
+    missing(query, prefix + job)
+    check_result(send("PUT", path, 409), {"code": "REPORT_NOT_PENDING"})
+    missing(query, prefix + job)
 
 
 def verify(urls, token, run_id, query, stop_redis):
@@ -179,6 +194,7 @@ def verify(urls, token, run_id, query, stop_redis):
     missing(query, key)
     seed(2000, "AUTHORIZED")
     journals = history()
+    check_result(send("GET", path, 200), pending)
     before = missing(query, key)
     cases.add("held")
     send("PUT", path, 204)
@@ -192,24 +208,28 @@ def verify(urls, token, run_id, query, stop_redis):
         snapshot(query, key, expected, before, original)
     cases.add("repeat")
 
+    # Check both live snapshots before the fixture expires either one.
+    before_auto = observe(query, key)[2]
+    automatic = send("POST", "/reports", 202)["id"]
+    current = {"id": automatic, "status": "COMPLETED", "count": len(payments)}
+    poll(send, automatic, current)
+    latest = snapshot(query, prefix + automatic, current, before_auto)
+    check_result(send("GET", path, 200), expected)
+    snapshot(query, key, expected, before, original)
+    cases.add("automatic")
+
     if query(f"PEXPIREAT {key} 1", "fixture") != ["1"]:
         raise ValueError("Could not expire the owned report")
     missing(query, key)
     check_result(send("GET", path, 200), expected)
     check_result(send("PUT", path, 409), {"code": "REPORT_NOT_PENDING"})
-    before = missing(query, key)
+    missing(query, key)
     cases.add("expiry")
 
-    automatic = send("POST", "/reports", 202)["id"]
-    current = {"id": automatic, "status": "COMPLETED", "count": len(payments)}
-    poll(send, automatic, current)
-    snapshot(query, prefix + automatic, current, before)
-    cases.add("automatic")
-
-    failed = send("POST", "/reports?mode=fail", 202)["id"]
-    poll(send, failed, {"id": failed, "status": "FAILED"})
-    missing(query, prefix + failed)
+    check_failed_job(send, query, prefix, "fail")
     cases.add("failed")
+    check_failed_job(send, query, prefix, "hold")
+    cases.add("unreleased")
 
     blocked = send("POST", "/reports?mode=hold", 202)["id"]
     if query(f"SET {prefix}{blocked} original NX", "fixture") != ["OK"]:
@@ -220,6 +240,8 @@ def verify(urls, token, run_id, query, stop_redis):
         raise ValueError("Report replaced a pre-existing entry")
     cases.add("collision")
 
+    check_result(send("GET", "/reports/" + automatic, 200), current)
+    snapshot(query, prefix + automatic, current, before_auto, latest)
     if query(f"GET {sentinel}", "fixture") != ["untouched"] or history() != journals:
         raise ValueError("Report activity changed unrelated data or dependency calls")
     cases.add("isolation")
@@ -230,6 +252,8 @@ def verify(urls, token, run_id, query, stop_redis):
         observe(query, prefix + automatic)
     except subprocess.CalledProcessError:
         check_result(send("GET", "/reports/" + automatic, 200), current)
+        if history() != journals:
+            raise ValueError("Status access changed dependency calls")
         cases.add("unavailable")
     return cases
 
