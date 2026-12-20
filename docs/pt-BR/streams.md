@@ -13,23 +13,51 @@ escopos separados. Só a liberação do pagamento chama dependências.
 1. Envie o JSON normal do pagamento via POST para `/test/progress/{scope}`
    sem chave de idempotência. A resposta 201 traz `{"status":"PENDING"}` e
    um Location. O pagamento ainda não foi criado.
-2. Faça GET desse Location. Leia o primeiro evento completo enviado pelo
-   servidor antes de liberar o pagamento. Desconectar mantém a operação pendente.
-3. Faça PUT para a mesma URL sem corpo. Isso libera a autorização uma única
-   vez, com o ID de correlação do PUT e o [contrato de pagamento](index.md#contract)
-   habitual. O PUT devolve o pagamento ou o erro de criação. Repeti-lo
-   retorna 409 mesmo que a primeira tentativa tenha falhado.
-4. Reconecte usando o ID do último evento completo. O exemplo deixa o
-   primeiro GET expirar de propósito após dois segundos (código de saída
-   28 do curl). Execute cada linha separadamente para continuar após o timeout.
+2. Faça GET desse Location, capture o ID do primeiro evento `PENDING`
+   completo e desconecte. Reconecte com esse ID em `Last-Event-ID`.
+3. Após o heartbeat, faça um único PUT sem corpo na mesma URL. Isso libera
+   a autorização com o ID de correlação do PUT e o
+   [contrato de pagamento](index.md#contract) habitual. O PUT devolve o
+   pagamento ou o erro de criação. Repeti-lo retorna 409 mesmo após uma falha.
+4. Leia `PROCESSING` e a decisão uma única vez, nessa ordem. Reconecte
+   com o ID final observado e espere um 204.
+
+Execute na raiz do repositório. O exemplo usa 1.250 centavos e espera
+`AUTHORIZED`. O smoke descartável usa 9.999 centavos para obter `DECLINED`
+e verifica que o banco recebeu uma única chamada. Ele rejeita IDs ausentes
+ou de outro escopo, lacunas, duplicatas e eventos incompletos.
 
 ```sh
 scope=$(python3 -c 'import uuid; print(uuid.uuid4())')
 url="$base/test/progress/$scope"
 curl -fsS "$url" -H "$auth" -H "$trace" -H 'Content-Type: application/json' -d "$request"
-curl -fsSN --max-time 2 "$url" -H "$auth" -H "$trace"
-curl -fsS -X PUT "$url" -H "$auth" -H "$trace"
-curl -fsSN "$url" -H "$auth" -H "$trace" -H "Last-Event-ID: $scope-1"
+AUTH="$auth" TRACE="$trace" python3 -B - "$url" "$scope" <<'PY'
+import os, sys
+from urllib.request import Request
+from scripts.smoke import checked_open, progress_event, progress_heartbeat, smoke_opener
+
+url, scope = sys.argv[1:]
+headers = dict(os.environ[key].split(": ", 1) for key in ("AUTH", "TRACE"))
+client = smoke_opener()
+with checked_open(client, Request(url, headers=headers), 200, "Read progress", timeout=3) as events:
+    progress_heartbeat(events)
+    first = progress_event(events, scope, 1, "PENDING")
+    print("PENDING", first)
+
+resume = Request(url, headers={**headers, "Last-Event-ID": first})
+with checked_open(client, resume, 200, "Resume progress", timeout=3) as events:
+    progress_heartbeat(events)
+    release = Request(url, headers=headers, method="PUT")
+    with checked_open(client, release, 201, "Release payment"):
+        print("Released")
+    print("PROCESSING", progress_event(events, scope, 2, "PROCESSING"))
+    last = progress_event(events, scope, 3, "AUTHORIZED")
+    print("AUTHORIZED", last)
+
+done = Request(url, headers={**headers, "Last-Event-ID": last})
+with checked_open(client, done, 204, "Resume terminal progress", timeout=3) as response:
+    print(response.status)
+PY
 ```
 
 A resposta 200 `text/event-stream` começa com um comentário de manutenção

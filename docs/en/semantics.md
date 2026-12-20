@@ -101,11 +101,22 @@ Stopping a poll leaves the job running. Unknown IDs return 404
   release or an automatic job returns 409 `REPORT_NOT_PENDING`. Without
   release the job fails after six seconds.
 
+Run the smoke client from the repository root. It submits once and accepts
+only one relative `Location` matching the ID in the 202 body. On the same
+service it confirms `PENDING` with GET, releases once with PUT (204) and
+polls that same URL with GET for up to two seconds. A different job, a
+redirect or a late result fails the check. The printed count depends on
+your payments. The disposable smoke test expects three.
+
 ```sh
-job=$(curl -fsS -X POST "$base/reports?mode=hold" -H "$auth" -H "$trace" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-curl -fsS "$base/reports/$job" -H "$auth" -H "$trace"
-curl -i -X PUT "$base/reports/$job" -H "$auth" -H "$trace"
-curl -fsS "$base/reports/$job" -H "$auth" -H "$trace"
+AUTH="$auth" TRACE="$trace" python3 -B - "$base" <<'PY'
+import os, sys
+from scripts.smoke import check_report, smoke_opener
+
+headers = dict(os.environ[key].split(": ", 1) for key in ("AUTH", "TRACE"))
+count = check_report(smoke_opener(), sys.argv[1], headers)
+print("COMPLETED", count)
+PY
 ```
 
 One handler allows 32 pending jobs and 128 total records. Excess submissions
