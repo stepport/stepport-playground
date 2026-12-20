@@ -1,6 +1,10 @@
 <a id="overview"></a>
 # StepPort Playground
 
+**First visit?** [Start the service, create a payment and observe a retry](first-payment.md#overview)
+in a disposable project with its own ports. The reference examples below
+use the default ports.
+
 Try a payment against a Go service and two independent WireMock instances.
 Use synthetic data only. Payments live in memory for the life of one server.
 You can also [record each creation in PostgreSQL](postgresql.md#overview)
@@ -309,5 +313,6 @@ git worktree remove ../playground-pinned
 ```
 
 See [contribution checks](../../CONTRIBUTING.md). Service tests belong here.
-The [framework scenarios](https://github.com/stepport/stepport-go/tree/main/acceptance/features)
-live in StepPort Go. The service supports P01–P24. Enable notifications for P14–P15.
+Browse the [framework scenarios](https://github.com/stepport/stepport-go/tree/main/acceptance/features)
+in StepPort Go. For standalone checks, use the [bundled mocks](first-payment.md#recovery)
+and enable [notifications](#notifications) when testing delivery.
