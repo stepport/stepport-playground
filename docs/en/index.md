@@ -250,6 +250,23 @@ removes only that project on exit. Run the same command again for a fresh
 503. When sharing results, record the full merged commit SHA that passed
 the [isolated build](#isolation) so consumers can pin that revision.
 
+<a id="smoke-status"></a>
+## Diagnose a smoke test status mismatch
+
+The [smoke test](../../scripts/smoke.py) names the failed operation and
+shows the method, route template and both HTTP statuses. For example,
+this failure means the first refund attempt found an existing refund.
+
+```text
+Refund payment (POST /payments/{id}/refund) expected HTTP 200, got 409 (ALREADY_REFUNDED)
+```
+
+Check which payment the test selected and whether an earlier action
+already refunded it. [Repeat on a fresh project](#recovery). Keep actual
+IDs, cursors, headers and bodies out of reports. The message includes only
+a recognized service error code when available. If the body is unreadable,
+invalid or larger than 4 KiB, the status mismatch still identifies the failure.
+
 <a id="notifications"></a>
 ## Test asynchronous notifications
 

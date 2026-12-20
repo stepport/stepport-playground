@@ -18,6 +18,25 @@ UNAVAILABLE = "22222222-2222-4222-8222-222222222222"
 RECOVERING = "33333333-3333-4333-8333-333333333333"
 MISSING = "44444444-4444-4444-8444-444444444444"
 
+# Diagnostics may print these templates, never the URL or its parameters.
+ROUTES = (
+    "/health", "/payments", "/payments/{id}", "/payments/{id}/refund",
+    "/payments/{id}/attachments", "/reports", "/reports/{id}", "/__admin/requests",
+    "/test/receipt/{profile}", "/test/binary/{profile}", "/test/exports/{scope}",
+    "/test/progress/{scope}",
+)
+ERROR_BODY_LIMIT = 4096
+ERROR_CODES = {
+    "ALREADY_REFUNDED", "ALREADY_RELEASED", "BANK_TIMEOUT", "CORS_FORBIDDEN",
+    "CUSTOMER_NOT_FOUND", "CUSTOMER_TIMEOUT", "CUSTOMER_UNAVAILABLE", "IDEMPOTENCY_CONFLICT",
+    "INVALID_AMOUNT", "INVALID_BANK_RESPONSE", "INVALID_CURSOR", "INVALID_CUSTOMER_RESPONSE",
+    "INVALID_REQUEST", "MISSING_CORRELATION_ID", "NOT_ACCEPTABLE", "NOT_AUTHORIZED",
+    "PAYMENT_NOT_FOUND", "PAYMENT_STORAGE_UNAVAILABLE", "PRECONDITION_FAILED", "REPORT_LIMIT",
+    "REPORT_NOT_FOUND", "REPORT_NOT_PENDING", "SCOPE_IN_USE", "SCOPE_NOT_FOUND", "STREAM_LIMIT",
+    "UNAUTHORIZED", "UNKNOWN_EVENT_ID", "UNSUPPORTED_ENCODING", "UNSUPPORTED_MEDIA_TYPE",
+    "UPLOAD_TOO_LARGE",
+}
+
 
 class Call(NamedTuple):
     method: str
@@ -32,6 +51,52 @@ def unique_fields(pairs):
     if len(fields) != len(pairs):
         raise ValueError("Duplicate JSON field")
     return fields
+
+
+def route_template(request):
+    path = request.selector.partition("?")[0].split("/")
+    for template in ROUTES:
+        parts = template.split("/")
+        if len(parts) == len(path) and all(
+                part.startswith("{") or part == value for part, value in zip(parts, path)):
+            return template
+    return "<unknown route>"
+
+
+def error_code(response):
+    """Read only a bounded diagnostic hint. The HTTP status is already known."""
+    def invalid_constant(_):
+        raise ValueError("Invalid JSON constant")
+
+    try:
+        with response:
+            data = response.read(ERROR_BODY_LIMIT + 1)
+        if len(data) > ERROR_BODY_LIMIT:
+            return None
+        body = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields,
+                          parse_constant=invalid_constant)
+    except Exception:
+        # Even read/close failures can carry sensitive data. Discard their entire
+        # exception chain before raising the original status mismatch.
+        return None
+    code = body.get("code") if isinstance(body, dict) else None
+    return code if isinstance(code, str) and code in ERROR_CODES else None
+
+
+def checked_open(local, request, expected, operation, *, timeout=5):
+    """Return the live response on success. Operations are fixed labels from the smoke test."""
+    try:
+        response = local.open(request, timeout=timeout)
+    except HTTPError as error:
+        # urllib also uses HTTPError for some expected replies, including 304.
+        response = error
+    if response.status == expected:
+        return response
+    observed = response.status
+    code = error_code(response)
+    hint = f" ({code})" if code else ""
+    raise ValueError(f"{operation} ({request.get_method()} {route_template(request)}) "
+                     f"expected HTTP {expected}, got {observed}{hint}")
 
 
 def check_history(service, journal, expected):
@@ -91,9 +156,9 @@ def check_receipts(local, base, token):
         headers = {"Authorization": "Bearer " + token, "X-Correlation-ID": trace}
         req = Request(base + "/test/receipt/" + profile, headers=headers)
         start = time.monotonic()
-        with local.open(req, timeout=5) as response:
+        with checked_open(local, req, 200, f"Measure {profile} receipt") as response:
             received_headers = time.monotonic()
-            if (response.status != 200 or response.headers.get("X-Correlation-ID") != trace
+            if (response.headers.get("X-Correlation-ID") != trace
                     or response.headers.get("Content-Type") != "text/plain; charset=utf-8"
                     or response.headers.get("Content-Length") != length):
                 raise ValueError(f"Unexpected {profile} receipt status or headers")
@@ -112,7 +177,8 @@ def check_interruptions(local, base, token):
     """Require failures at specific stages of an HTTP/1.1 exchange."""
     def receipt(profile, timeout=5):
         headers = {"Authorization": "Bearer " + token, "X-Correlation-ID": str(uuid.uuid4())}
-        return local.open(Request(base + "/test/receipt/" + profile, headers=headers), timeout=timeout)
+        req = Request(base + "/test/receipt/" + profile, headers=headers)
+        return checked_open(local, req, 200, f"Check {profile} receipt", timeout=timeout)
 
     for profile, expected in [("disconnect", ConnectionResetError), ("stall-headers", TimeoutError)]:
         try:
@@ -122,7 +188,7 @@ def check_interruptions(local, base, token):
             pass
 
     with receipt("truncated") as response:
-        if (response.status != 200 or response.headers.get("Content-Length") != "4"
+        if (response.headers.get("Content-Length") != "4"
                 or "Transfer-Encoding" in response.headers):
             raise ValueError("Missing declared length on truncated receipt")
         try:
@@ -136,7 +202,7 @@ def check_interruptions(local, base, token):
 
     for profile, prefix in [("stall-body", b""), ("stall-prefix", b"PA")]:
         with receipt(profile, timeout=1) as response:
-            if (response.status != 200 or response.headers.get("Content-Length") != "4"
+            if (response.headers.get("Content-Length") != "4"
                     or response.read(len(prefix)) != prefix):
                 raise ValueError(f"Unexpected headers or prefix for {profile}")
             try:
@@ -147,24 +213,24 @@ def check_interruptions(local, base, token):
                 raise ValueError(f"Expected a blocked read for {profile}")
 
     with receipt("fixed") as response:
-        if response.status != 200 or response.read(5) != b"PAID":
+        if response.read(5) != b"PAID":
             raise ValueError("Receipt failed after interruption")
 
 
 def check_exports(local, base, headers, send):
     path = "/test/exports/" + str(uuid.uuid4())
     request = Request(base + path + "?format=ndjson&gate=true", headers=headers)
-    with local.open(request, timeout=3) as response:
+    with checked_open(local, request, 200, "Read export", timeout=3) as response:
         first = response.readline(256)
         if first != '{"id":"pay-1","status":"AUTHORIZED","label":"café"}\r\n'.encode():
             raise ValueError("Missing first payment record before release")
-        send(path, 204, headers, method="PUT")
+        send("Release export", path, 204, headers, method="PUT")
         tail = response.read(512).splitlines()
         if [json.loads(row)["id"] for row in tail] != ["pay-2", "pay-3"]:
             raise ValueError("Unexpected records after release")
 
     request = Request(base + "/test/binary/receipt", headers={**headers, "Accept-Encoding": "gzip"})
-    with local.open(request, timeout=3) as response:
+    with checked_open(local, request, 200, "Download receipt", timeout=3) as response:
         if response.headers.get("Content-Encoding") != "gzip":
             raise ValueError("Expected a compressed receipt")
         with gzip.GzipFile(fileobj=response) as decoded:
@@ -183,7 +249,7 @@ def check_attachment(local, base, headers, payment):
             + b'Content-Type: application/octet-stream\r\n\r\n' + file + b'\r\n--upload--\r\n')
     req = Request(base + payment + "/attachments", data=iter([data[:32], data[32:]]),
                   headers={**headers, "Content-Type": "multipart/form-data; boundary=upload"})
-    with local.open(req, timeout=3) as response:
+    with checked_open(local, req, 200, "Upload attachment", timeout=3) as response:
         if json.load(response) != {"parts": [
             {"name": "note", "type": "text/plain", "size": 4, "sha256": hashlib.sha256(note).hexdigest()},
             {"name": "file", "type": "application/octet-stream", "size": 3, "sha256": hashlib.sha256(file).hexdigest()},
@@ -196,17 +262,18 @@ def check_progress(local, base, headers, send, history, expected):
     path = "/test/progress/" + scope
     headers = {**headers, "X-Correlation-ID": scope}
     body = {"customerId": CUSTOMER, "amount": 9999, "currency": "BRL"}
-    if send(path, 201, headers, body) != {"status": "PENDING"}:
+    if send("Prepare progress", path, 201, headers, body) != {"status": "PENDING"}:
         raise ValueError("Missing pending state")
-    with local.open(Request(base + path, headers=headers), timeout=3) as events:
+    request = Request(base + path, headers=headers)
+    with checked_open(local, request, 200, "Read progress", timeout=3) as events:
         first = [events.readline(256) for _ in range(7)]
         if (first[2] != f"id: {scope}-1\n".encode() or b"PENDING" not in first[4] or first[-1] != b"\n"):
             raise ValueError("Missing pending event before release")
     history("customer")
     history("bank")
     resumed = Request(base + path, headers={**headers, "Last-Event-ID": scope + "-1"})
-    with local.open(resumed, timeout=3) as events:
-        if send(path, 201, headers, method="PUT")["status"] != "DECLINED":
+    with checked_open(local, resumed, 200, "Resume progress", timeout=3) as events:
+        if send("Release payment", path, 201, headers, method="PUT")["status"] != "DECLINED":
             raise ValueError("Unexpected payment decision")
         tail = events.read(1024)
         if (b"PENDING" in tail or tail.count(b"PROCESSING") != 1 or tail.count(b"DECLINED") != 1
@@ -260,35 +327,37 @@ def run(*, directory=None, image=None, expected_id=None):
 
 
 def check_semantics(local, base, headers, send, selected, listing):
-    with local.open(Request(base + selected, headers=headers), timeout=5) as res:
+    with checked_open(local, Request(base + selected, headers=headers), 200, "Read validator") as res:
         tag = res.headers["ETag"]
         data = res.read()
         if tag != '"' + hashlib.sha256(data).hexdigest() + '"' or res.headers["Vary"] != "Accept":
             raise ValueError("Invalid payment validator")
-    with local.open(Request(base + selected, headers=headers, method="HEAD"), timeout=5) as res:
+    head = Request(base + selected, headers=headers, method="HEAD")
+    with checked_open(local, head, 200, "Check metadata") as res:
         if res.headers["ETag"] != tag or res.read() or int(res.headers["Content-Length"]) != len(data):
             raise ValueError("HEAD and GET differ")
-    send(selected, 304, {**headers, "If-None-Match": tag})
-    summary = send(selected, 200, {**headers, "Accept": "application/vnd.stepport.summary+json"})
+    send("Revalidate payment", selected, 304, {**headers, "If-None-Match": tag})
+    summary = send("Read summary", selected, 200, {**headers, "Accept": "application/vnd.stepport.summary+json"})
     if summary != {"id": selected.split("/")[-1], "status": "AUTHORIZED"}:
         raise ValueError("Unexpected summary")
-    send(selected, 204, {"Origin": "https://client.example", "Access-Control-Request-Method": "GET"}, method="OPTIONS")
-    send(selected, 403, {"Origin": "https://other.example", "Access-Control-Request-Method": "GET"}, method="OPTIONS")
+    for origin, expected in [("https://client.example", 204), ("https://other.example", 403)]:
+        send("Check preflight", selected, expected, {"Origin": origin, "Access-Control-Request-Method": "GET"},
+             method="OPTIONS")
 
     query = f"/payments?limit=1&customerId={CUSTOMER}&status=DECLINED&status=AUTHORIZED"
-    first = send(query, 200, headers)
-    second = send(query + "&cursor=" + first["nextCursor"], 200, headers)
+    first = send("Read first page", query, 200, headers)
+    second = send("Read next page", query + "&cursor=" + first["nextCursor"], 200, headers)
     if first["items"] + second["items"] != listing or len(first["items"]) != 1 or second["nextCursor"] != "":
         raise ValueError("Paged payments differ from the original list")
 
-    report = send("/reports?mode=hold", 202, headers, method="POST")
+    report = send("Submit report", "/reports?mode=hold", 202, headers, method="POST")
     status = "/reports/" + report["id"]
-    if report["status"] != "PENDING" or send(status, 200, headers) != report:
+    if report["status"] != "PENDING" or send("Check pending report", status, 200, headers) != report:
         raise ValueError("Report advanced before release")
-    send(status, 204, headers, method="PUT")
+    send("Release report", status, 204, headers, method="PUT")
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
-        report = send(status, 200, headers)
+        report = send("Poll report", status, 200, headers)
         if report["status"] != "PENDING":
             break
         time.sleep(0.01)
@@ -296,26 +365,19 @@ def check_semantics(local, base, headers, send, selected, listing):
         raise ValueError("Missing payment snapshot")
 
     conditional = {**headers, "If-Match": tag}
-    send(selected, 200, conditional, {"description": "Winner"}, method="PATCH")
-    send(selected, 412, conditional, {"description": "Stale"}, method="PATCH")
-    if send(selected, 200, {**headers, "If-None-Match": tag})["description"] != "Winner":
+    send("Update payment", selected, 200, conditional, {"description": "Winner"}, method="PATCH")
+    send("Reject stale edit", selected, 412, conditional, {"description": "Stale"}, method="PATCH")
+    if send("Read winning edit", selected, 200, {**headers, "If-None-Match": tag})["description"] != "Winner":
         raise ValueError("Stale PATCH replaced current data")
 
 
 def verify(urls, token):
     local = build_opener(ProxyHandler({}))
 
-    def send(path, status, headers=None, body=None, service="playground", method=None):
+    def send(operation, path, status, headers=None, body=None, service="playground", method=None):
         data = json.dumps(body).encode() if body else None
         req = Request(urls[service] + path, data=data, headers=headers or {}, method=method)
-        try:
-            response = local.open(req, timeout=5)
-        except HTTPError as err:
-            response = err
-        with response:
-            if response.status != status:
-                code = json.load(response).get("code", "unknown")
-                raise ValueError(f"{path} returned {response.status} ({code}), expected {status}")
+        with checked_open(local, req, status, operation) as response:
             if status in (204, 304):
                 if response.read():
                     raise ValueError("Expected an empty response")
@@ -325,9 +387,10 @@ def verify(urls, token):
     expected = {"customer": [], "bank": [], "notification": []}
 
     def history(service):
-        return check_history(service, send("/__admin/requests", 200, service=service), expected[service])
+        journal = send(f"Read {service} journal", "/__admin/requests", 200, service=service)
+        return check_history(service, journal, expected[service])
 
-    if send("/health", 200) != {"status": "UP"}:
+    if send("Check health", "/health", 200) != {"status": "UP"}:
         raise ValueError("Unexpected health response")
 
     check_receipts(local, urls["playground"], token)
@@ -346,7 +409,7 @@ def verify(urls, token):
         trace = headers["X-Correlation-ID"] = str(uuid.uuid4())
         body = {"customerId": customer, "amount": amount, "currency": "BRL"}
         keyed = {**headers, "Idempotency-Key": str(uuid.uuid4())}
-        payment = send("/payments", 201, keyed, body)
+        payment = send("Create payment", "/payments", 201, keyed, body)
         key = str(uuid.UUID(payment["id"]))
         if payment != dict(body, id=key, status=decision):
             raise ValueError(f"Unexpected {decision} payment")
@@ -358,11 +421,11 @@ def verify(urls, token):
 
         before = history("customer"), history("bank")
         keyed["X-Correlation-ID"] = str(uuid.uuid4())
-        if send("/payments", 201, keyed, body) != payment:
+        if send("Replay payment", "/payments", 201, keyed, body) != payment:
             raise ValueError("Replay changed the original payment")
         if (history("customer"), history("bank")) != before:
             raise ValueError("Replay replaced customer or bank events")
-        if send("/payments/" + key, 200, headers) != payment:
+        if send("Retrieve payment", "/payments/" + key, 200, headers) != payment:
             raise ValueError("Stored payment differs from response")
 
         if customer == RECOVERING:
@@ -370,26 +433,26 @@ def verify(urls, token):
             # before starting another authorization that can send a notification.
             time.sleep(2)
             history("notification")
-            if send(f"/payments?customerId={customer}", 200, headers) != [payment]:
+            if send("Check recovered payment", f"/payments?customerId={customer}", 200, headers) != [payment]:
                 raise ValueError("Expected one recovered payment after replay")
         elif decision == "AUTHORIZED":
             selected = "/payments/" + key
 
-    listing = send(f"/payments?customerId={CUSTOMER}&status=DECLINED&status=AUTHORIZED", 200, headers)
+    listing = send("List payments", f"/payments?customerId={CUSTOMER}&status=DECLINED&status=AUTHORIZED", 200, headers)
     if sorted(p["status"] for p in listing) != ["AUTHORIZED", "DECLINED"]:
         raise ValueError("Unexpected payment list after replay")
     check_semantics(local, urls["playground"], headers, send, selected, listing)
     check_attachment(local, urls["playground"], headers, selected)
     check_progress(local, urls["playground"], headers, send, history, expected)
-    changed = send(selected, 200, headers, {"description": "Order 714"}, method="PATCH")
+    changed = send("Edit description", selected, 200, headers, {"description": "Order 714"}, method="PATCH")
     if changed.get("description") != "Order 714":
         raise ValueError("Description update failed")
-    if send(selected + "/refund", 200, headers, method="POST")["status"] != "REFUNDED":
+    if send("Refund payment", selected + "/refund", 200, headers, method="POST")["status"] != "REFUNDED":
         raise ValueError("Refund failed")
-    if send(selected + "/refund", 409, headers, method="POST")["code"] != "ALREADY_REFUNDED":
+    if send("Repeat refund", selected + "/refund", 409, headers, method="POST")["code"] != "ALREADY_REFUNDED":
         raise ValueError("A second refund must fail")
-    send(selected, 204, headers, method="DELETE")
-    if send(selected, 404, headers)["code"] != "PAYMENT_NOT_FOUND":
+    send("Delete payment", selected, 204, headers, method="DELETE")
+    if send("Check deleted payment", selected, 404, headers)["code"] != "PAYMENT_NOT_FOUND":
         raise ValueError("Removed payment is still available")
 
     for customer, result, code, lookups in [
@@ -397,7 +460,7 @@ def verify(urls, token):
         (UNAVAILABLE, 503, "CUSTOMER_UNAVAILABLE", [503, 503]),
     ]:
         trace = headers["X-Correlation-ID"] = str(uuid.uuid4())
-        if send("/payments", result, headers, dict(body, customerId=customer)) != {"code": code}:
+        if send("Check customer failure", "/payments", result, headers, dict(body, customerId=customer)) != {"code": code}:
             raise ValueError(f"Expected {code}")
         for status in lookups:
             expected["customer"].append(Call("GET", "/customers/" + customer, status, trace))
