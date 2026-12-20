@@ -1,12 +1,116 @@
-"""Exercise receipt and WireMock checks without Docker."""
+"""Exercise HTTP diagnostics, receipt and WireMock checks without Docker."""
 
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import traceback
 import unittest
 from http.client import IncompleteRead, RemoteDisconnected
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+from urllib.request import Request
 
 import smoke
+
+
+class SmokeStatusTest(unittest.TestCase):
+    marker = "SYNTHETIC_PRIVATE_VALUE"
+
+    def mismatch(self, body, *, failure=None):
+        req = Request(f"http://localhost/payments/{self.marker}/refund?cursor={self.marker}",
+                      headers={"Authorization": "Bearer " + self.marker}, data=self.marker.encode())
+        source = io.BytesIO(body)
+        source.read = Mock(wraps=source.read, side_effect=failure)
+
+        def refuse(request, timeout):
+            error = HTTPError(request.full_url, 409, self.marker, {"Set-Cookie": self.marker}, source)
+            raise error from OSError(self.marker)
+
+        local = Mock(open=Mock(side_effect=refuse))
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            try:
+                smoke.checked_open(local, req, 200, "Refund payment")
+            except ValueError as error:
+                traceback.print_exc()
+                self.assertIsNone(error.__cause__)
+                self.assertIsNone(error.__context__)
+                message = str(error)
+            else:
+                self.fail("Expected a status mismatch")
+        local.open.assert_called_once_with(req, timeout=5)
+        source.read.assert_called_once_with(smoke.ERROR_BODY_LIMIT + 1)
+        self.assertTrue(source.closed)
+        self.assertNotIn(self.marker, output.getvalue())
+        return message
+
+    def test_only_known_codes_are_printed(self):
+        prefix = "Refund payment (POST /payments/{id}/refund) expected HTTP 200, got 409"
+        known = json.dumps({"code": "ALREADY_REFUNDED", "detail": self.marker}).encode()
+        self.assertEqual(self.mismatch(known.ljust(smoke.ERROR_BODY_LIMIT)), prefix + " (ALREADY_REFUNDED)")
+        for value in (self.marker, "UNKNOWN_CODE", "ALREADY_REFUNDED\n" + self.marker,
+                      None, 1, True, [self.marker], {"code": self.marker}):
+            with self.subTest(kind=type(value)):
+                self.assertEqual(self.mismatch(json.dumps({"code": value}).encode()), prefix)
+
+    def test_bad_response_preserves_status(self):
+        valid = b'{"code":"ALREADY_REFUNDED"}'
+        cases = [
+            b"", b"<html>error</html>", b"\xff", valid[:-1], valid + b"junk",
+            b"null", b"true", b"42", b'"ALREADY_REFUNDED"', b"[" + valid + b"]",
+            b'{"error":' + valid + b"}", b'{"code":"UNAUTHORIZED","code":"ALREADY_REFUNDED"}',
+            b'{"code":"ALREADY_REFUNDED","detail":NaN}', b"[" * 1500 + b"]" * 1500,
+            valid.ljust(smoke.ERROR_BODY_LIMIT + 1), self.marker.encode(),
+        ]
+        for index, body in enumerate(cases):
+            with self.subTest(case=index):
+                self.assertEqual(self.mismatch(body),
+                                 "Refund payment (POST /payments/{id}/refund) expected HTTP 200, got 409")
+
+    def test_nested_read_failure_cannot_replace_or_chain_to_status(self):
+        def fail(size):
+            raise TimeoutError(self.marker) from IncompleteRead(self.marker.encode())
+
+        self.assertEqual(self.mismatch(b"", failure=fail),
+                         "Refund payment (POST /payments/{id}/refund) expected HTTP 200, got 409")
+
+    @patch("smoke.build_opener")
+    def test_smoke_reports_first_failed_operation_without_retry(self, opener):
+        source = io.BytesIO(self.marker.encode())
+        opener.return_value.open.side_effect = HTTPError("http://localhost/health", 503, self.marker, {}, source)
+        with self.assertRaises(ValueError) as error:
+            smoke.verify({"playground": "http://localhost"}, self.marker)
+        self.assertEqual(str(error.exception), "Check health (GET /health) expected HTTP 200, got 503")
+        self.assertTrue(source.closed)
+        opener.return_value.open.assert_called_once()
+
+    def test_unexpected_success_and_route_templates(self):
+        for path, template in [
+            ("/payments?cursor=" + self.marker, "/payments"),
+            ("/payments/" + self.marker, "/payments/{id}"),
+            ("/reports/" + self.marker, "/reports/{id}"),
+            ("/test/exports/" + self.marker + "?gate=true", "/test/exports/{scope}"),
+            ("/" + self.marker, "<unknown route>"),
+        ]:
+            with self.subTest(template=template):
+                req = Request("http://localhost" + path, method="HEAD")
+                response = io.BytesIO()
+                response.status = 204
+                with self.assertRaises(ValueError) as error:
+                    smoke.checked_open(Mock(open=Mock(return_value=response)), req, 200, "Read headers")
+                self.assertEqual(str(error.exception), f"Read headers (HEAD {template}) expected HTTP 200, got 204")
+                self.assertTrue(response.closed)
+
+    def test_expected_http_error_is_left_open_for_the_caller(self):
+        req = Request("http://localhost/payments/" + self.marker)
+        for status, body in [(304, b""), (404, b'{"code":"PAYMENT_NOT_FOUND"}')]:
+            with self.subTest(status=status):
+                source = io.BytesIO(body)
+                local = Mock(open=Mock(side_effect=HTTPError(req.full_url, status, "", {}, source)))
+                with smoke.checked_open(local, req, status, "Read payment", timeout=3) as response:
+                    self.assertEqual(response.read(), body)
+                self.assertTrue(source.closed)
+                local.open.assert_called_once_with(req, timeout=3)
 
 
 class SmokeReceiptTest(unittest.TestCase):

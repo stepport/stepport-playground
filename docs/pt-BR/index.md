@@ -261,6 +261,24 @@ remove apenas esse projeto ao terminar. Repita o comando para obter um novo
 o merge que passou no [build isolado](#isolation) para que os consumidores
 possam fixar essa revisão.
 
+<a id="smoke-status"></a>
+## Diagnostique um status inesperado no teste de fumaça
+
+O [teste de fumaça](../../scripts/smoke.py) identifica a operação que falhou
+e mostra o método, o modelo da rota e os dois status HTTP. Neste exemplo,
+o pagamento já estava estornado na primeira tentativa de estorno.
+
+```text
+Refund payment (POST /payments/{id}/refund) expected HTTP 200, got 409 (ALREADY_REFUNDED)
+```
+
+Confira qual pagamento o teste selecionou e se uma ação anterior já o
+estornou. [Repita em um projeto novo](#recovery). Omita IDs reais, cursores,
+headers e corpos das requisições e respostas nos relatórios. A mensagem inclui
+apenas um código de erro reconhecido pelo serviço, quando disponível. Se o
+corpo estiver ilegível, for inválido ou exceder 4 KiB, a diferença entre os
+status ainda identifica a falha.
+
 <a id="notifications"></a>
 ## Teste notificações assíncronas
 
