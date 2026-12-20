@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "status": "proposed",
+  "protocol": "AMQP 0-9-1",
+  "creation": {
+    "requestHeaders": { "X-Correlation-ID": "auth-01" },
+    "requestBody": { "amount": 1250, "currency": "BRL" },
+    "responseBody": {
+      "id": "a5b9c6f0-1dd6-4eb7-98a2-535d6680301d",
+      "amount": 1250,
+      "currency": "BRL",
+      "status": "AUTHORIZED"
+    }
+  },
+  "authorization": {
+    "exchange": "payment.events",
+    "routingKey": "payment.authorized.v1",
+    "properties": {
+      "messageId": "8affdf47-1b3e-42e8-8cc3-3e10cfe3d2fb",
+      "correlationId": "auth-01",
+      "contentType": "application/json",
+      "type": "payment.authorized.v1"
+    },
+    "headers": {
+      "schemaVersion": { "type": "int32", "value": 1 }
+    },
+    "body": {
+      "paymentId": "a5b9c6f0-1dd6-4eb7-98a2-535d6680301d",
+      "amount": 1250,
+      "currency": "BRL",
+      "status": "AUTHORIZED"
+    }
+  },
+  "refund": {
+    "exchange": "payment.commands",
+    "routingKey": "payment.refund.v1",
+    "properties": {
+      "messageId": "24c1d230-5181-4cca-89b1-612dc26b6e5f",
+      "correlationId": "refund-01",
+      "contentType": "application/json",
+      "type": "payment.refund.v1"
+    },
+    "headers": {
+      "schemaVersion": { "type": "int32", "value": 1 }
+    },
+    "body": {
+      "paymentId": "a5b9c6f0-1dd6-4eb7-98a2-535d6680301d"
+    }
+  },
+  "unsupported": {
+    "exchange": "payment.commands",
+    "routingKey": "payment.refund.v1",
+    "properties": {
+      "messageId": "3d26aafd-588e-4348-8c9f-e42689a25040",
+      "correlationId": "refund-02",
+      "contentType": "application/json",
+      "type": "payment.refund.v1"
+    },
+    "headers": {
+      "schemaVersion": { "type": "int32", "value": 2 }
+    },
+    "body": {
+      "paymentId": "a5b9c6f0-1dd6-4eb7-98a2-535d6680301d"
+    }
+  },
+  "rejected": {
+    "exchange": "payment.dead",
+    "routingKey": "payment.refund.rejected.v1",
+    "properties": {
+      "messageId": "3d26aafd-588e-4348-8c9f-e42689a25040",
+      "correlationId": "refund-02",
+      "contentType": "application/json",
+      "type": "payment.refund.v1"
+    },
+    "headers": {
+      "schemaVersion": { "type": "int32", "value": 2 },
+      "x-death": [
+        {
+          "queue": "payment.refunds",
+          "reason": "rejected",
+          "count": 1,
+          "exchange": "payment.commands",
+          "routing-keys": [
+            "payment.refund.v1"
+          ]
+        }
+      ]
+    },
+    "body": {
+      "paymentId": "a5b9c6f0-1dd6-4eb7-98a2-535d6680301d"
+    }
+  }
+}
