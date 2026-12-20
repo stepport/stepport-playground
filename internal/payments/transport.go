@@ -14,6 +14,7 @@ import (
 
 // These routes exercise the HTTP client without reading or changing payments.
 func registerTestRoutes(mux *http.ServeMux, s *Handler) {
+	mux.HandleFunc("GET /test/binary/{profile}", s.protect(serveBinary))
 	mux.HandleFunc("GET /test/receipt/{profile}", s.protect(serveReceipt))
 	mux.HandleFunc("GET /test/cookies", s.protect(echoLocale))
 	mux.HandleFunc("GET /test/redirect", s.protect(func(w http.ResponseWriter, r *http.Request) {

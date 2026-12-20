@@ -31,8 +31,9 @@ func (n *notifier) dispatch(id, trace string) {
 	})
 }
 
-// Close prevents further dispatch, cancels in-flight notifications and waits for them to stop.
+// Close stops subscriptions, prevents further dispatch and drains notifications.
 func (s *Handler) Close() {
+	s.StopStreams()
 	n := &s.notifications
 	if n.url == "" {
 		return

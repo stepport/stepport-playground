@@ -7,6 +7,7 @@ You can also [record each creation in PostgreSQL](postgresql.md#overview)
 or [check the payment ID and key expiry in Redis](redis.md#overview).
 The service has no dependency on StepPort.
 
+Try [live progress, exports, binary receipts and uploads](streams.md#overview).
 See [versioned builds and rollback](release.md) for image checks.
 
 <a id="run"></a>
@@ -206,7 +207,7 @@ Use customer `22222222-2222-4222-8222-222222222222` to exhaust both attempts.
 | 401 | `UNAUTHORIZED` | Missing or invalid token. Includes a Bearer challenge |
 | 404 | `PAYMENT_NOT_FOUND` | Unknown payment ID |
 | 409 | `IDEMPOTENCY_CONFLICT`, `NOT_AUTHORIZED`, `ALREADY_REFUNDED` | Reused key with different inputs or invalid refund |
-| 415 | `UNSUPPORTED_MEDIA_TYPE` | Expected JSON or XML for the route |
+| 415 | `UNSUPPORTED_MEDIA_TYPE` | Expected JSON, XML or multipart form data for the route |
 | 422 | `CUSTOMER_NOT_FOUND` | Customer returned 404. No bank call |
 | 502 | `INVALID_CUSTOMER_RESPONSE`, `INVALID_BANK_RESPONSE` | Unavailable dependency, unexpected status or invalid body |
 | 503 | `CUSTOMER_UNAVAILABLE` | Customer returned 503 twice. No bank call |

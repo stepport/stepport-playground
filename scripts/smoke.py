@@ -1,6 +1,8 @@
 """Build and exercise a disposable Compose project without touching a running stack."""
 
 import argparse
+import gzip
+import hashlib
 import json
 import os
 import subprocess
@@ -149,6 +151,71 @@ def check_interruptions(local, base, token):
             raise ValueError("Receipt failed after interruption")
 
 
+def check_exports(local, base, headers, send):
+    path = "/test/exports/" + str(uuid.uuid4())
+    request = Request(base + path + "?format=ndjson&gate=true", headers=headers)
+    with local.open(request, timeout=3) as response:
+        first = response.readline(256)
+        if first != '{"id":"pay-1","status":"AUTHORIZED","label":"café"}\r\n'.encode():
+            raise ValueError("Missing first payment record before release")
+        send(path, 204, headers, method="PUT")
+        tail = response.read(512).splitlines()
+        if [json.loads(row)["id"] for row in tail] != ["pay-2", "pay-3"]:
+            raise ValueError("Unexpected records after release")
+
+    request = Request(base + "/test/binary/receipt", headers={**headers, "Accept-Encoding": "gzip"})
+    with local.open(request, timeout=3) as response:
+        if response.headers.get("Content-Encoding") != "gzip":
+            raise ValueError("Expected a compressed receipt")
+        with gzip.GzipFile(fileobj=response) as decoded:
+            block = bytes(range(256)) * 128
+            for _ in range(64):
+                if decoded.read(len(block)) != block:
+                    raise ValueError("Unexpected receipt bytes")
+            if decoded.read(1):
+                raise ValueError("Oversized receipt")
+
+
+def check_attachment(local, base, headers, payment):
+    note, file = b"test", b"\xff\x00\x80"
+    data = (b'--upload\r\nContent-Disposition: form-data; name="note"\r\n\r\n' + note
+            + b'\r\n--upload\r\nContent-Disposition: form-data; name="file"; filename="demo.bin"\r\n'
+            + b'Content-Type: application/octet-stream\r\n\r\n' + file + b'\r\n--upload--\r\n')
+    req = Request(base + payment + "/attachments", data=iter([data[:32], data[32:]]),
+                  headers={**headers, "Content-Type": "multipart/form-data; boundary=upload"})
+    with local.open(req, timeout=3) as response:
+        if json.load(response) != {"parts": [
+            {"name": "note", "type": "text/plain", "size": 4, "sha256": hashlib.sha256(note).hexdigest()},
+            {"name": "file", "type": "application/octet-stream", "size": 3, "sha256": hashlib.sha256(file).hexdigest()},
+        ]}:
+            raise ValueError("Unexpected upload receipt")
+
+
+def check_progress(local, base, headers, send, history, expected):
+    scope = str(uuid.uuid4())
+    path = "/test/progress/" + scope
+    headers = {**headers, "X-Correlation-ID": scope}
+    body = {"customerId": CUSTOMER, "amount": 9999, "currency": "BRL"}
+    if send(path, 201, headers, body) != {"status": "PENDING"}:
+        raise ValueError("Missing pending state")
+    with local.open(Request(base + path, headers=headers), timeout=3) as events:
+        first = [events.readline(256) for _ in range(7)]
+        if (first[2] != f"id: {scope}-1\n".encode() or b"PENDING" not in first[4] or first[-1] != b"\n"):
+            raise ValueError("Missing pending event before release")
+    history("customer")
+    history("bank")
+    resumed = Request(base + path, headers={**headers, "Last-Event-ID": scope + "-1"})
+    with local.open(resumed, timeout=3) as events:
+        if send(path, 201, headers, method="PUT")["status"] != "DECLINED":
+            raise ValueError("Unexpected payment decision")
+        tail = events.read(1024)
+        if (b"PENDING" in tail or tail.count(b"PROCESSING") != 1 or tail.count(b"DECLINED") != 1
+                or tail.index(b"PROCESSING") > tail.index(b"DECLINED")):
+            raise ValueError("Unexpected events after resume")
+    expected["customer"].append(Call("GET", "/customers/" + CUSTOMER, 200, scope))
+    expected["bank"].append(Call("POST", "/authorizations", 200, scope, body))
+
+
 def run(*, directory=None, image=None, expected_id=None):
     project = "payments-" + uuid.uuid4().hex
     env = dict(os.environ, PLAYGROUND_PORT="0", CUSTOMER_PORT="0", BANK_PORT="0",
@@ -222,6 +289,8 @@ def verify(urls, token):
 
     check_receipts(local, urls["playground"], token)
     check_interruptions(local, urls["playground"], token)
+    check_exports(local, urls["playground"], {"Authorization": "Bearer " + token,
+                                           "X-Correlation-ID": str(uuid.uuid4())}, send)
     for service in expected:
         history(service)
 
@@ -266,6 +335,8 @@ def verify(urls, token):
     listing = send(f"/payments?customerId={CUSTOMER}&status=DECLINED&status=AUTHORIZED", 200, headers)
     if sorted(p["status"] for p in listing) != ["AUTHORIZED", "DECLINED"]:
         raise ValueError("Unexpected payment list after replay")
+    check_attachment(local, urls["playground"], headers, selected)
+    check_progress(local, urls["playground"], headers, send, history, expected)
     changed = send(selected, 200, headers, {"description": "Order 714"}, method="PATCH")
     if changed.get("description") != "Order 714":
         raise ValueError("Description update failed")
@@ -291,7 +362,7 @@ def verify(urls, token):
     time.sleep(2)
     for service in expected:
         history(service)
-    print("Passed receipts, interruptions, payments, replay, lifecycle, retries, notification and forbidden call checks.")
+    print("Passed streams, files, receipts, interruptions, payments, replay, lifecycle, retries, notification and forbidden call checks.")
 
 
 if __name__ == "__main__":

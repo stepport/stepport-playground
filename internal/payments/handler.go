@@ -39,9 +39,10 @@ type Handler struct {
 	insertCreation       func(context.Context, payment) error
 	writeReplay          func(ctx context.Context, key, paymentID string) error
 	notifications        notifier
+	streams              streamRegistry
 }
 
-// New creates an isolated payment store. Call Close to stop pending notifications.
+// New creates an isolated payment store. Call Close to stop streams and notifications.
 func New(cfg Config) (*Handler, error) {
 	if cfg.Token == "" || strings.ContainsAny(cfg.Token, " \t\r\n") {
 		return nil, errors.New("PLAYGROUND_TOKEN must be a nonempty token without whitespace")
@@ -102,6 +103,8 @@ func New(cfg Config) (*Handler, error) {
 	mux.HandleFunc("PATCH /payments/{id}", s.protect(s.update))
 	mux.HandleFunc("DELETE /payments/{id}", s.protect(s.remove))
 	mux.HandleFunc("POST /payments/{id}/refund", s.protect(s.refund))
+	mux.HandleFunc("POST /payments/{id}/attachments", s.protect(s.attachments))
+	s.registerStreams(mux)
 	registerTestRoutes(mux, s)
 	return s, nil
 }
@@ -153,17 +156,25 @@ func decodeRequest(w http.ResponseWriter, r *http.Request, target any) bool {
 	return true
 }
 
-func (s *Handler) create(w http.ResponseWriter, r *http.Request) {
+func paymentInput(w http.ResponseWriter, r *http.Request) (request, bool) {
 	var input request
 	if !decodeRequest(w, r, &input) {
-		return
+		return input, false
 	}
 	if !customerID.MatchString(input.CustomerID) || input.Currency != "BRL" {
 		fail(w, http.StatusBadRequest, "INVALID_REQUEST")
-		return
+		return input, false
 	}
 	if input.Amount <= 0 {
 		fail(w, http.StatusBadRequest, "INVALID_AMOUNT")
+		return input, false
+	}
+	return input, true
+}
+
+func (s *Handler) create(w http.ResponseWriter, r *http.Request) {
+	input, ok := paymentInput(w, r)
+	if !ok {
 		return
 	}
 
