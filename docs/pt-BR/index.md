@@ -113,6 +113,42 @@ inspecione o header da resposta diretamente. Um navegador pode recusar o cookie.
 `POST /test/xml` devolve um documento `application/xml` de até 64 KiB.
 Diretivas XML, inclusive DTDs, são rejeitadas.
 
+<a id="receipt"></a>
+## Meça a entrega do recibo
+
+`GET /test/receipt/{profile}` retorna um recibo sintético com status 200 e
+`Content-Type: text/plain; charset=utf-8`. Use o token Bearer e o
+`X-Correlation-ID` da [criação](#payment). A resposta devolve o ID de
+correlação. Você pode testar essa rota sem criar um pagamento.
+
+| Perfil | Corpo | Bytes | Content-Length | Entrega |
+|---|---|---:|---|---|
+| `fixed` | `PAID` | 4 | 4 | Uma gravação |
+| `empty` | Vazio | 0 | 0 | Apenas headers |
+| `utf8` | `café` | 5 | 5 | Termina com os bytes `c3 a9` |
+| `slow-headers` | `PAID` | 4 | 4 | Aguarda 400 ms antes de enviar os headers |
+| `slow-body` | `PAID` | 4 | 4 | Envia os headers e aguarda 400 ms antes do primeiro byte do corpo |
+| `streamed` | `PAID` | 4 | Ausente | Envia `PA`, aguarda 400 ms e grava `ID` |
+
+Os corpos não têm quebra de linha no final. Conte apenas os bytes do
+conteúdo, excluindo a estrutura de transporte HTTP. O envio imediato de um
+trecho não garante uma leitura separada no cliente. O servidor controla a
+pausa e as medições do cliente também incluem escalonamento e transporte.
+Um perfil desconhecido ou uma query string retorna 400 com `INVALID_REQUEST`.
+O servidor interrompe a espera em caso de desconexão. A rota não mantém
+estado nem chama os serviços de clientes, banco ou notificações.
+
+```sh
+curl --no-buffer -i "$base/test/receipt/streamed" -H "$auth" -H "$trace"
+python3 -B scripts/smoke.py
+```
+
+O [teste de fumaça com Compose](../../scripts/smoke.py) verifica cada corpo
+e tamanho declarado, observa pelo menos 200 ms de cada pausa em loopback e
+confere os históricos dos três mocks antes de criar pagamentos. Ao terminar,
+remove o próprio ambiente. [Fixe o SHA completo do commit testado](#isolation)
+ao compartilhar os resultados.
+
 <a id="contract"></a>
 ## Contrato HTTP
 

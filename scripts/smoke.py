@@ -74,6 +74,37 @@ def check_history(service, journal, expected):
     return ids
 
 
+def check_receipts(local, base, token):
+    """Verify actual payload bytes separately from the declared length."""
+    for profile, expected, length in [
+        ("fixed", b"PAID", "4"),
+        ("empty", b"", "0"),
+        ("utf8", b"caf\xc3\xa9", "5"),
+        ("slow-headers", b"PAID", "4"),
+        ("slow-body", b"PAID", "4"),
+        ("streamed", b"PAID", None),
+    ]:
+        trace = str(uuid.uuid4())
+        headers = {"Authorization": "Bearer " + token, "X-Correlation-ID": trace}
+        req = Request(base + "/test/receipt/" + profile, headers=headers)
+        start = time.monotonic()
+        with local.open(req, timeout=5) as response:
+            received_headers = time.monotonic()
+            if (response.status != 200 or response.headers.get("X-Correlation-ID") != trace
+                    or response.headers.get("Content-Type") != "text/plain; charset=utf-8"
+                    or response.headers.get("Content-Length") != length):
+                raise ValueError(f"Unexpected {profile} receipt status or headers")
+            first = response.read(1)
+            received_first = time.monotonic()
+            if first + response.read(len(expected) + 1) != expected:
+                raise ValueError(f"Expected {len(expected)} specific bytes for {profile} receipt")
+            # Allow 200 ms of the 400 ms pause for scheduling and local forwarding.
+            if ((profile == "slow-headers" and received_headers - start < 0.2)
+                    or (profile == "slow-body" and received_first - received_headers < 0.2)
+                    or (profile == "streamed" and time.monotonic() - received_first < 0.2)):
+                raise ValueError(f"Missing pause for {profile} receipt")
+
+
 def run(*, directory=None, image=None, expected_id=None):
     project = "payments-" + uuid.uuid4().hex
     env = dict(os.environ, PLAYGROUND_PORT="0", CUSTOMER_PORT="0", BANK_PORT="0",
@@ -145,6 +176,10 @@ def verify(urls, token):
     if send("/health", 200) != {"status": "UP"}:
         raise ValueError("Unexpected health response")
 
+    check_receipts(local, urls["playground"], token)
+    for service in expected:
+        history(service)
+
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
     for customer, amount, decision, lookups in [
         (RECOVERING, 1250, "AUTHORIZED", [503, 200]),
@@ -211,7 +246,7 @@ def verify(urls, token):
     time.sleep(2)
     for service in expected:
         history(service)
-    print("Passed payments, replay, lifecycle, retries, notification and forbidden call checks.")
+    print("Passed receipts, payments, replay, lifecycle, retries, notification and forbidden call checks.")
 
 
 if __name__ == "__main__":

@@ -2,20 +2,78 @@ package payments
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"io"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // These routes exercise the HTTP client without reading or changing payments.
 func registerTestRoutes(mux *http.ServeMux, s *Handler) {
+	mux.HandleFunc("GET /test/receipt/{profile}", s.protect(serveReceipt))
 	mux.HandleFunc("GET /test/cookies", s.protect(echoLocale))
 	mux.HandleFunc("GET /test/redirect", s.protect(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/health", http.StatusFound)
 	}))
 	mux.HandleFunc("POST /test/xml", s.protect(echoXML))
+}
+
+func serveReceipt(w http.ResponseWriter, r *http.Request) {
+	if r.URL.RawQuery != "" || r.URL.ForceQuery {
+		fail(w, http.StatusBadRequest, "INVALID_REQUEST")
+		return
+	}
+
+	profile := r.PathValue("profile")
+	body := "PAID"
+	switch profile {
+	case "fixed", "slow-body", "streamed":
+	case "empty":
+		body = ""
+	case "utf8":
+		body = "café"
+	case "slow-headers":
+		if !waitForReceipt(r.Context()) {
+			return
+		}
+	default:
+		fail(w, http.StatusBadRequest, "INVALID_REQUEST")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if profile != "streamed" {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	}
+	w.WriteHeader(http.StatusOK)
+	if profile == "streamed" {
+		if _, err := io.WriteString(w, body[:2]); err != nil {
+			return
+		}
+		body = body[2:]
+	}
+	// Flush the headers alone or the first two bytes before starting the timer.
+	if profile == "slow-body" || profile == "streamed" {
+		if http.NewResponseController(w).Flush() != nil || !waitForReceipt(r.Context()) {
+			return
+		}
+	}
+	io.WriteString(w, body)
+}
+
+func waitForReceipt(ctx context.Context) bool {
+	timer := time.NewTimer(400 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func echoLocale(w http.ResponseWriter, r *http.Request) {
