@@ -8,6 +8,7 @@ or [check the payment ID and key expiry in Redis](redis.md#overview).
 The service has no dependency on StepPort.
 
 Try [live progress, exports, binary receipts and uploads](streams.md#overview).
+Check [validators, negotiation, pagination and reports](semantics.md#overview).
 See [versioned builds and rollback](release.md) for image checks.
 
 <a id="run"></a>
@@ -30,7 +31,7 @@ bank use ports 9090, 9091 and 9092. Override them with `PLAYGROUND_PORT`,
 ## Create and retrieve a payment
 
 Send a positive 64-bit integer in centavos. The only supported currency is
-`BRL`. All payment routes require a bearer token and a correlation ID.
+`BRL`. Payment reads and writes require a bearer token and a correlation ID.
 Use the sample customer below with the [bundled mappings](../../wiremock).
 
 ```sh

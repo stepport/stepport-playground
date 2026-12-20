@@ -8,6 +8,10 @@ import (
 
 func (s *Handler) list(w http.ResponseWriter, r *http.Request) {
 	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err == nil && (q.Has("cursor") || q.Has("limit")) {
+		s.page(w, q)
+		return
+	}
 	if err != nil || !validFilters(q) {
 		fail(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return
@@ -46,12 +50,20 @@ func (s *Handler) update(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
-	p, ok := s.payments.describe(r.PathValue("id"), patch.Description)
-	if !ok {
-		fail(w, http.StatusNotFound, "PAYMENT_NOT_FOUND")
-		return
+	p, code := s.payments.describe(r.PathValue("id"), patch.Description, r.Header.Values("If-Match"))
+	switch code {
+	case "PAYMENT_NOT_FOUND":
+		fail(w, http.StatusNotFound, code)
+	case "INVALID_REQUEST":
+		fail(w, http.StatusBadRequest, code)
+	case "PRECONDITION_FAILED":
+		fail(w, http.StatusPreconditionFailed, code)
+	default:
+		_, tag := representation(p, fullType)
+		w.Header().Set("ETag", tag)
+		w.Header().Set("Cache-Control", "private, no-cache")
+		respond(w, http.StatusOK, p)
 	}
-	respond(w, http.StatusOK, p)
 }
 
 func (s *Handler) refund(w http.ResponseWriter, r *http.Request) {

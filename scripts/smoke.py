@@ -259,6 +259,49 @@ def run(*, directory=None, image=None, expected_id=None):
         compose("down", "--volumes", *cleanup)
 
 
+def check_semantics(local, base, headers, send, selected, listing):
+    with local.open(Request(base + selected, headers=headers), timeout=5) as res:
+        tag = res.headers["ETag"]
+        data = res.read()
+        if tag != '"' + hashlib.sha256(data).hexdigest() + '"' or res.headers["Vary"] != "Accept":
+            raise ValueError("Invalid payment validator")
+    with local.open(Request(base + selected, headers=headers, method="HEAD"), timeout=5) as res:
+        if res.headers["ETag"] != tag or res.read() or int(res.headers["Content-Length"]) != len(data):
+            raise ValueError("HEAD and GET differ")
+    send(selected, 304, {**headers, "If-None-Match": tag})
+    summary = send(selected, 200, {**headers, "Accept": "application/vnd.stepport.summary+json"})
+    if summary != {"id": selected.split("/")[-1], "status": "AUTHORIZED"}:
+        raise ValueError("Unexpected summary")
+    send(selected, 204, {"Origin": "https://client.example", "Access-Control-Request-Method": "GET"}, method="OPTIONS")
+    send(selected, 403, {"Origin": "https://other.example", "Access-Control-Request-Method": "GET"}, method="OPTIONS")
+
+    query = f"/payments?limit=1&customerId={CUSTOMER}&status=DECLINED&status=AUTHORIZED"
+    first = send(query, 200, headers)
+    second = send(query + "&cursor=" + first["nextCursor"], 200, headers)
+    if first["items"] + second["items"] != listing or len(first["items"]) != 1 or second["nextCursor"] != "":
+        raise ValueError("Paged payments differ from the original list")
+
+    report = send("/reports?mode=hold", 202, headers, method="POST")
+    status = "/reports/" + report["id"]
+    if report["status"] != "PENDING" or send(status, 200, headers) != report:
+        raise ValueError("Report advanced before release")
+    send(status, 204, headers, method="PUT")
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        report = send(status, 200, headers)
+        if report["status"] != "PENDING":
+            break
+        time.sleep(0.01)
+    if report["status"] != "COMPLETED" or report["count"] != 3:
+        raise ValueError("Missing payment snapshot")
+
+    conditional = {**headers, "If-Match": tag}
+    send(selected, 200, conditional, {"description": "Winner"}, method="PATCH")
+    send(selected, 412, conditional, {"description": "Stale"}, method="PATCH")
+    if send(selected, 200, {**headers, "If-None-Match": tag})["description"] != "Winner":
+        raise ValueError("Stale PATCH replaced current data")
+
+
 def verify(urls, token):
     local = build_opener(ProxyHandler({}))
 
@@ -273,7 +316,7 @@ def verify(urls, token):
             if response.status != status:
                 code = json.load(response).get("code", "unknown")
                 raise ValueError(f"{path} returned {response.status} ({code}), expected {status}")
-            if status == 204:
+            if status in (204, 304):
                 if response.read():
                     raise ValueError("Expected an empty response")
                 return None
@@ -335,6 +378,7 @@ def verify(urls, token):
     listing = send(f"/payments?customerId={CUSTOMER}&status=DECLINED&status=AUTHORIZED", 200, headers)
     if sorted(p["status"] for p in listing) != ["AUTHORIZED", "DECLINED"]:
         raise ValueError("Unexpected payment list after replay")
+    check_semantics(local, urls["playground"], headers, send, selected, listing)
     check_attachment(local, urls["playground"], headers, selected)
     check_progress(local, urls["playground"], headers, send, history, expected)
     changed = send(selected, 200, headers, {"description": "Order 714"}, method="PATCH")
@@ -362,7 +406,7 @@ def verify(urls, token):
     time.sleep(2)
     for service in expected:
         history(service)
-    print("Passed streams, files, receipts, interruptions, payments, replay, lifecycle, retries, notification and forbidden call checks.")
+    print("Passed validators, negotiation, pages, reports, streams, files, receipts, interruptions, payments, replay, lifecycle, retries, notification and forbidden call checks.")
 
 
 if __name__ == "__main__":
