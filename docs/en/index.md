@@ -9,6 +9,7 @@ Try a payment against a Go service and two independent WireMock instances.
 Use synthetic data only. Payments live in memory for the life of one server.
 You can also [record each creation in PostgreSQL](postgresql.md#overview)
 or [check the payment ID and key expiry in Redis](redis.md#overview).
+See the [standalone checks and proposed storage examples](persistence.md#overview).
 The service has no dependency on StepPort.
 
 Try [live progress, exports, binary receipts and uploads](streams.md#overview).

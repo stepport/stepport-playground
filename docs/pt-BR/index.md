@@ -9,6 +9,7 @@ Teste um pagamento com um serviço Go e duas instâncias independentes do WireMo
 Use apenas dados sintéticos. Os pagamentos ficam na memória durante a execução
 de cada servidor. Você também pode [registrar cada criação no PostgreSQL](postgresql.md#overview)
 ou [verificar o ID de um pagamento e a expiração da chave no Redis](redis.md#overview).
+Veja as [verificações independentes e os exemplos de persistência propostos](persistence.md#overview).
 O serviço não depende do StepPort.
 
 Experimente [eventos em tempo real, exportações, recibos binários e anexos](streams.md#overview).
