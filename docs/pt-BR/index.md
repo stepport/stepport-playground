@@ -7,9 +7,10 @@ abaixo usam as portas padrão.
 
 Teste um pagamento com um serviço Go e duas instâncias independentes do WireMock.
 Use apenas dados sintéticos. Os pagamentos ficam na memória durante a execução
-de cada servidor. Você também pode [registrar cada criação no PostgreSQL](postgresql.md#overview)
-ou [verificar o ID de um pagamento e a expiração da chave no Redis](redis.md#overview).
-Veja as [verificações independentes e os exemplos de persistência propostos](persistence.md#overview).
+de cada servidor. Você também pode [registrar cada criação no PostgreSQL](postgresql.md#overview),
+[verificar o ID de um pagamento e a expiração da chave no Redis](redis.md#overview) ou
+[armazenar relatórios concluídos no cache do Redis](persistence.md#reports).
+Execute as [verificações independentes](persistence.md#baseline) separadamente.
 O serviço não depende do StepPort.
 
 Experimente [eventos em tempo real, exportações, recibos binários e anexos](streams.md#overview).
@@ -341,8 +342,8 @@ Use Go 1.26 e dois serviços HTTP compatíveis. Para reutilizar os mocks
 incluídos, pare o ambiente anterior com `docker compose down` e execute
 `docker compose up --wait customer bank`. As configurações opcionais incluem
 `LISTEN_ADDR`, `BANK_TIMEOUT` e `NOTIFICATION_URL` (URL base das notificações).
-Para testar a gravação, escolha entre [`PLAYGROUND_POSTGRES_URL`](postgresql.md#configuration)
-e as [configurações do Redis](redis.md#configuration).
+Para testar a gravação, escolha um perfil entre [PostgreSQL](postgresql.md#configuration),
+[repetição de pagamentos no Redis](redis.md#configuration) e [relatórios no Redis](persistence.md#report-settings).
 Mantenha o serviço em uma rede de testes confiável.
 
 ```sh

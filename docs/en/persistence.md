@@ -2,9 +2,8 @@
 # Verify the effects of a payment
 
 Run the [current checks](#baseline) to compare HTTP responses with independent
-observations in each store. The [report cache](#reports) and [mixed payment
-history](#decisions) describe proposed checks for [issue #55](https://github.com/stepport/stepport-playground/issues/55).
-The service still keeps reports in memory.
+observations in each store. The [Redis report cache](#reports) is optional.
+The [mixed payment history](#decisions) remains a proposed PostgreSQL check.
 
 <a id="baseline"></a>
 ## Run the current checks separately
@@ -13,20 +12,21 @@ From the repository root, use Go 1.26, Python 3.12 and Docker Compose v2
 with `--wait`. Run one command at a time.
 
 ```sh
-go test -count=1 -run '^TestRedisConfiguration$' ./cmd/playground
+go test -count=1 -run '^TestRedis(Report)?Configuration$' ./cmd/playground
 python3 -B scripts/smoke.py
 python3 -B scripts/postgresql.py
 python3 -B scripts/redis_replay.py
+python3 -B scripts/redis_reports.py
 ```
 
-The [configuration test](../../cmd/playground/main_test.go) checks that
-enabling both PostgreSQL and Redis prevents startup. The [smoke test](../../scripts/smoke.py)
+The [configuration tests](../../cmd/playground/main_test.go) check that
+combining storage profiles prevents startup. The [smoke test](../../scripts/smoke.py)
 uses the default in-memory store. It checks replay and a report with three
 payments. Each Python script creates its own Compose project with temporary
 ports and removes its resources on exit. Use synthetic data, keep credentials
 out of logs and repeat with a fresh project.
 
-Each storage script creates a payment for 1250 centavos in BRL and repeats
+The PostgreSQL and Redis replay scripts each create a payment for 1250 centavos in BRL and repeat
 the same `POST /payments` on the same instance with the original idempotency key
 and a new correlation ID. Expect two 201 responses with identical payment ID,
 body and `Location`. Each echoes its own correlation ID. Check the WireMock
@@ -47,24 +47,37 @@ be between those samples plus 60,000 ms, inclusive, and still in the future.
 Only compare absolute deadlines across replays.
 
 <a id="reports"></a>
-## Proposed Redis cache for completed reports
+## Verify completed reports in Redis
 
-Use a separate optional profile with a fresh UUID per run and dedicated
-reader and writer accounts scoped to that run's report keys. Keep the
-[report HTTP contract](semantics.md#reports) and the 60-second payment
-record unchanged. The cache lifetime is a configurable positive whole
-number of seconds. This example uses 120 seconds from the Redis write,
-independent of the lifetime of the HTTP status resource.
+Run the [service tests](../../internal/payments/redis_report_test.go) and the
+[standalone check](../../scripts/redis_reports.py) from the repository root.
+Like [CI](../../.github/workflows/playground.yml), repeat the check in a fresh project.
+Each invocation builds the Playground locally, generates new credentials and
+uses dynamic loopback ports. It removes only its own Compose project, volumes
+and local builds, including after a partial startup.
 
-1. Start with exactly two live payments. Submit one empty `POST /reports?mode=hold`.
+```sh
+go test -count=1 -run '^TestRedisReport' ./cmd/playground ./internal/payments
+python3 -B scripts/redis_reports.py
+python3 -B scripts/redis_reports.py
+```
+
+The check follows the [report HTTP contract](semantics.md#reports). The
+expected result comes from the submitted ID and the payments created by
+the script. Both HTTP and Redis must match it independently.
+
+1. Create two BRL payments for the [sample customer](index.md#payment),
+   one authorized for 1250 centavos and one declined for 9999.
+   Submit one empty `POST /reports?mode=hold`.
    Save the 202 body's `id` field as the opaque `reportId`. Verify that the relative
    `Location` is `/reports/<reportId>`. Use the ID unchanged in
    `playground:<runId>:reports:<reportId>`.
-2. Confirm `PENDING` and a missing key. Add a third payment, then release
+2. Confirm `PENDING` and a missing key. Add a payment for 2000 centavos, then release
    the same job once with an empty PUT before the six-second deadline.
    The 204 acknowledges release. Poll only the original URL with GET,
-   with a deadline. The worker must confirm one atomic write of the JSON
-   string and its expiry before exposing `COMPLETED`.
+   for up to three seconds. The worker has 500 ms to connect, authenticate
+   and confirm one atomic `SET <key> <json> NX PX 120000` before exposing
+   `COMPLETED`.
 3. Read the exact key and compare the decoded value and HTTP result with
    the expected object below, substituting the submitted job's ID. The
    count comes from the two payments present at submission.
@@ -73,10 +86,41 @@ independent of the lifetime of the HTTP status resource.
 {"id":"<reportId>","status":"COMPLETED","count":2}
 ```
 
-Check the initial expiry against Redis time just before release and at the
-first read using 120,000 ms. Repeated GETs and a second PUT (409) must
-preserve the value, deadline and bank call count. A new report should count
-three payments. Verify write attempts independently in service tests.
+As `report_reader`, sample Redis time just before release. Use one transaction
+with `GET`, `PEXPIRETIME` and `TIME` on the primary for the first result.
+In Unix milliseconds, the absolute expiry must be in the future and between
+the two server timestamps plus 120,000 ms, inclusive. Two more HTTP GETs
+and a second PUT (409) must preserve the exact value and absolute expiry.
+After the fixture forces expiry, GET still returns the completed report.
+Neither GET nor PUT recreates the key. A new report counts three payments.
+The WireMock journals must still show only three customer and three bank calls.
+
+<a id="report-settings"></a>
+### Configure the optional report cache
+
+The [Compose overlay](../../compose.redis-reports.yaml) adds a private
+[Redis primary](../../redis/Dockerfile) with no published port or persistence.
+Use synthetic data on a trusted test network. For the [standalone binary](index.md#external),
+set the four variables together. Leaving all four empty disables caching.
+Partial settings or combining this profile with PostgreSQL or
+[Redis payment replay](redis.md#configuration) prevents startup.
+
+| Service variable | Value |
+|---|---|
+| `PLAYGROUND_REPORT_REDIS_ADDR` | Primary host and port, `redis:6379` in Compose |
+| `PLAYGROUND_REPORT_REDIS_RUN_ID` | Fresh lowercase UUID shared with the Redis fixture |
+| `PLAYGROUND_REPORT_REDIS_WRITER_PASSWORD` | Password for `report_writer`, limited to `SET` on this run's report keys |
+| `PLAYGROUND_REPORT_REDIS_TTL_SECONDS` | Whole seconds from 1 to 86400, measured from the write. The script uses 120 |
+
+Give only the Redis container `PLAYGROUND_REPORT_REDIS_READER_PASSWORD`
+for the scoped `report_reader` and `PLAYGROUND_REPORT_REDIS_FIXTURE_PASSWORD`
+for the test account. Generate three distinct passwords of 32–64 lowercase
+hex characters. Keep credentials and expanded Compose settings out of logs.
+The cache lifetime is independent of the two-minute HTTP status lifetime
+and the fixed 60-second payment replay lifetime.
+
+<a id="report-failures"></a>
+### Interpret failures
 
 | Case | Required observation |
 |---|---|
@@ -84,8 +128,12 @@ three payments. Verify write attempts independently in service tests.
 | Confirmed write rejection | The job reaches `FAILED` with no new result. Preserve any pre-existing value. |
 | Lost acknowledgement or cancellation after dispatch | Do not report success or retry the write. The job reaches `FAILED` if still available. Zero or one result may exist. Fail the check and inspect the exact key before teardown. |
 
-A denied, timed-out or incomplete read cannot prove absence. Confirm that
-an unrelated entry survived, then remove only the disposable project's resources.
+A denied, timed-out or incomplete read cannot prove absence. The script checks
+that the reader cannot write and that both service roles are denied access to
+another run and the payment namespace. It verifies an unrelated entry before
+stopping Redis. The next Redis read must fail while the HTTP report remains
+available. When sharing results, record the [full merged revision](index.md#isolation)
+and its successful CI run.
 
 <a id="decisions"></a>
 ## Proposed PostgreSQL check for two decisions

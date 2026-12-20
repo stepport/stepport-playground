@@ -19,7 +19,36 @@ func TestRedisWriter(t *testing.T) {
 	auth := "*3\r\n$4\r\nAUTH\r\n$14\r\npayment_writer\r\n$32\r\n" + password + "\r\n"
 	set := "*6\r\n$3\r\nSET\r\n$124\r\nplayground:" + run + ":idempotency:" + digest +
 		"\r\n$36\r\n" + id + "\r\n$2\r\nNX\r\n$2\r\nPX\r\n$5\r\n60000\r\n"
+	checkRedisWrite(t, auth, set, password, func(ctx context.Context, addr string) error {
+		write, err := redisWriter(addr, run, password)
+		if err != nil {
+			return err
+		}
+		return write(ctx, "MiXed:opaque key", id)
+	})
+}
 
+func TestRedisReportWriter(t *testing.T) {
+	const run = "22222222-2222-4222-8222-222222222222"
+	password := strings.Repeat("b2", 16)
+	auth := "*3\r\n$4\r\nAUTH\r\n$13\r\nreport_writer\r\n$32\r\n" + password + "\r\n"
+	set := "*6\r\n$3\r\nSET\r\n$66\r\nplayground:" + run + ":reports:report-123\r\n$50\r\n" +
+		`{"id":"report-123","status":"COMPLETED","count":0}` +
+		"\r\n$2\r\nNX\r\n$2\r\nPX\r\n$6\r\n137000\r\n"
+	checkRedisWrite(t, auth, set, password, func(ctx context.Context, addr string) error {
+		write, err := redisReportWriter(Config{
+			ReportRedisAddr: addr, ReportRedisRunID: run,
+			ReportRedisWriterPassword: password, ReportRedisTTLSeconds: "137",
+		})
+		if err != nil {
+			return err
+		}
+		return write(ctx, report{ID: "report-123", Status: "COMPLETED", Count: new(int)})
+	})
+}
+
+func checkRedisWrite(t *testing.T, auth, set, password string, write func(context.Context, string) error) {
+	t.Helper()
 	for _, outcome := range []string{"confirmed", "wrong password", "collision", "partial reply", "cancelled"} {
 		t.Run(outcome, func(t *testing.T) {
 			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -33,12 +62,8 @@ func TestRedisWriter(t *testing.T) {
 			if err := listener.SetDeadline(deadline); err != nil {
 				t.Fatal(err)
 			}
-			write, err := redisWriter(listener.Addr().String(), run, password)
-			if err != nil {
-				t.Fatal(err)
-			}
 			done := make(chan error, 1)
-			go func() { done <- write(ctx, "MiXed:opaque key", id) }()
+			go func() { done <- write(ctx, listener.Addr().String()) }()
 			conn, err := listener.AcceptTCP()
 			if err != nil {
 				t.Fatal(err)
@@ -76,7 +101,7 @@ func TestRedisWriter(t *testing.T) {
 			select {
 			case err := <-done:
 				if (err == nil) != (outcome == "confirmed") {
-					t.Fatal("only a complete confirmation may publish a payment")
+					t.Fatal("only a complete confirmation may publish a result")
 				}
 				if err != nil && (strings.Contains(err.Error(), "invalid-secret") || strings.Contains(err.Error(), password)) {
 					t.Fatal("Redis credentials or response leaked")

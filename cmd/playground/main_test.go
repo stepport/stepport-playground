@@ -35,6 +35,10 @@ func configureTest(t *testing.T) {
 	t.Setenv("PLAYGROUND_REDIS_ADDR", "")
 	t.Setenv("PLAYGROUND_REDIS_RUN_ID", "")
 	t.Setenv("PLAYGROUND_REDIS_WRITER_PASSWORD", "")
+	t.Setenv("PLAYGROUND_REPORT_REDIS_ADDR", "")
+	t.Setenv("PLAYGROUND_REPORT_REDIS_RUN_ID", "")
+	t.Setenv("PLAYGROUND_REPORT_REDIS_WRITER_PASSWORD", "")
+	t.Setenv("PLAYGROUND_REPORT_REDIS_TTL_SECONDS", "")
 }
 
 func TestHandlerConfiguration(t *testing.T) {
@@ -110,6 +114,47 @@ func TestRedisConfiguration(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRedisReportConfiguration(t *testing.T) {
+	configureTest(t)
+	const prefix = "PLAYGROUND_REPORT_REDIS_"
+	password := strings.Repeat("12", 16)
+	t.Setenv(prefix+"ADDR", "redis:6379")
+	t.Setenv(prefix+"RUN_ID", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+	t.Setenv(prefix+"WRITER_PASSWORD", password)
+	for _, ttl := range []string{"1", "120", "86400"} {
+		t.Setenv(prefix+"TTL_SECONDS", ttl)
+		api, err := newHandler()
+		if err != nil {
+			t.Fatal("expected configuration without opening a Redis connection")
+		}
+		api.Close()
+	}
+	for name, invalid := range map[string][]string{
+		prefix + "ADDR":            {"", ":6379", "redis://invalid-secret@host:6379"},
+		prefix + "RUN_ID":          {"", "*", "invalid-secret"},
+		prefix + "WRITER_PASSWORD": {"", "invalid-secret", strings.Repeat("f", 65)},
+		prefix + "TTL_SECONDS":     {"", "invalid-secret", "0", "-1", "1.5", "120s", "86401", "4294967297"},
+		"PLAYGROUND_POSTGRES_URL":  {"postgres://writer:invalid-secret@db/payments"},
+		"PLAYGROUND_REDIS_ADDR":    {"redis:6379"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, value := range invalid {
+				t.Setenv(name, value)
+				if _, err := newHandler(); err == nil || strings.Contains(err.Error(), "invalid-secret") ||
+					strings.Contains(err.Error(), password) {
+					t.Fatal("expected a redacted configuration error")
+				}
+			}
+		})
+	}
+	t.Setenv("PLAYGROUND_REDIS_ADDR", "redis:6379")
+	t.Setenv("PLAYGROUND_REDIS_RUN_ID", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+	t.Setenv("PLAYGROUND_REDIS_WRITER_PASSWORD", strings.Repeat("ab", 16))
+	if _, err := newHandler(); err == nil {
+		t.Fatal("expected mutually exclusive Redis profiles")
 	}
 }
 

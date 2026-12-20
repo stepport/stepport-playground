@@ -73,3 +73,15 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -B scripts/redis_replay.py
+
+  redis-reports:
+    name: Redis report snapshots and expiry
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -B scripts/redis_reports.py
+      - name: Repeat in a fresh project
+        run: python3 -B scripts/redis_reports.py

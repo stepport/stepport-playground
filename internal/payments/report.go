@@ -1,6 +1,7 @@
 package payments
 
 import (
+	"context"
 	"crypto/rand"
 	"io"
 	"net/http"
@@ -35,24 +36,24 @@ type reportRegistry struct {
 	jobs    map[string]*reportJob
 	active  int
 	workers sync.WaitGroup
-	stopped chan struct{}
+	stop    context.Context
+	cancel  context.CancelFunc
+	write   func(context.Context, report) error
 }
 
 func (s *Handler) registerReports(mux *http.ServeMux) {
 	s.reports.jobs = make(map[string]*reportJob)
-	s.reports.stopped = make(chan struct{})
+	s.reports.stop, s.reports.cancel = context.WithCancel(context.Background())
 	mux.HandleFunc("POST /reports", s.protect(s.submitReport))
 	mux.HandleFunc("GET /reports/{id}", s.protect(s.reports.status))
 	mux.HandleFunc("PUT /reports/{id}", s.protect(s.reports.release))
 }
 
-func (reg *reportRegistry) close() {
+// StopReports cancels held jobs and in-flight writes as graceful shutdown starts.
+func (s *Handler) StopReports() {
+	reg := &s.reports
 	reg.mu.Lock()
-	select {
-	case <-reg.stopped:
-	default:
-		close(reg.stopped)
-	}
+	reg.cancel()
 	clear(reg.jobs)
 	reg.mu.Unlock()
 	reg.workers.Wait()
@@ -92,10 +93,8 @@ func (s *Handler) submitReport(w http.ResponseWriter, r *http.Request) {
 func (reg *reportRegistry) start(mode string, count int) (report, bool) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	select {
-	case <-reg.stopped:
+	if reg.stop.Err() != nil {
 		return report{}, false
-	default:
 	}
 	now := time.Now()
 	for id, job := range reg.jobs {
@@ -123,21 +122,35 @@ func (reg *reportRegistry) start(mode string, count int) (report, bool) {
 		timer := time.NewTimer(time.Until(job.deadline))
 		defer timer.Stop()
 		select {
-		case <-reg.stopped:
+		case <-reg.stop.Done():
 		case <-gate:
 		case <-timer.C:
 		}
 		reg.mu.Lock()
-		defer reg.mu.Unlock()
-		reg.active--
 		// A release accepted before the deadline wins even if both
 		// timer and release are ready when the worker resumes.
 		success := mode == "complete" || mode == "hold" && job.release == nil
 		job.release = nil
+		reg.mu.Unlock()
+
+		// Keep the pending slot and snapshot private until confirmation.
+		// Polls and other jobs must not wait for Redis.
+		completed := report{ID: result.ID, Status: "COMPLETED", Count: &count}
+		if success && reg.write != nil {
+			ctx, cancel := context.WithTimeout(reg.stop, defaultTimeout)
+			success = ctx.Err() == nil && reg.write(ctx, completed) == nil && ctx.Err() == nil
+			cancel()
+		}
+
+		reg.mu.Lock()
+		defer reg.mu.Unlock()
+		reg.active--
+		if reg.stop.Err() != nil {
+			return
+		}
 		job.report.Status = "FAILED"
 		if success {
-			job.report.Status = "COMPLETED"
-			job.report.Count = &count
+			job.report = completed
 		}
 		job.expires = time.Now().Add(reportLifetime)
 	})
