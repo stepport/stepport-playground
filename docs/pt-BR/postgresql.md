@@ -2,24 +2,26 @@
 # Verifique a criação de pagamentos no PostgreSQL
 
 Use o [ambiente com PostgreSQL](../../compose.postgresql.yaml) para confirmar
-que a criação e a repetição de um pagamento geram um só registro e uma só
-chamada ao banco. O [ambiente HTTP padrão](index.md#run) e o teste de
+que uma autorização e uma recusa para o mesmo cliente geram dois registros
+e duas chamadas ao banco, mesmo após uma repetição e um conflito de chave.
+O [ambiente HTTP padrão](index.md#run) e o teste de
 fumaça continuam funcionando sem banco de dados.
 
 Para a verificação automática, use Python 3.12 e Docker Compose v2 na raiz do
 repositório. O [teste de integração](../../scripts/postgresql.py) cria um
-projeto descartável, verifica gravações bem-sucedidas e falhas e remove o
-projeto ao terminar.
+projeto descartável com um novo cliente, verifica gravações bem-sucedidas e
+falhas e remove o projeto ao terminar. Execute duas vezes para conferir o isolamento.
 
 ```sh
+python3 -B scripts/postgresql.py
 python3 -B scripts/postgresql.py
 ```
 
 <a id="replay"></a>
-## Confira uma repetição
+## Confira as duas decisões e repita a autorização
 
 Execute este bloco na raiz do repositório com curl. Ele usa o cliente de
-exemplo em uma base nova, gera senhas hexadecimais distintas e uma chave nova
+exemplo em uma base nova, gera senhas hexadecimais distintas e duas chaves novas
 e atribui portas dinâmicas de loopback. Ao sair, o `trap` remove apenas os
 contêineres, a rede, os volumes e a imagem local deste projeto, mesmo se a
 preparação falhar.
@@ -42,31 +44,55 @@ preparação falhar.
   trap 'stack down --volumes --rmi local' EXIT
   stack up --build --wait --wait-timeout 90
   base="http://$(stack port playground 8080)"
-  bank="http://$(stack port bank 8080)"
-  key=$(python3 -c 'import uuid; print(uuid.uuid4())')
-  for trace in first replay
-  do
-    curl -ifsS --max-time 5 "$base/payments" \
-      -H "Authorization: Bearer $PLAYGROUND_TOKEN" -H "X-Correlation-ID: $trace" \
-      -H "Idempotency-Key: $key" -H 'Content-Type: application/json' \
-      -d '{"customerId":"11111111-1111-4111-8111-111111111111","amount":1250,"currency":"BRL"}'
+  key_a=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  key_b=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  inspect() {
     stack exec -T postgres psql -X -v ON_ERROR_STOP=1 -U payment_reader -d payments <<'SQL'
 SELECT id, customer_id, amount, currency, status
 FROM playground.payment_creations
-WHERE customer_id = '11111111-1111-4111-8111-111111111111';
+WHERE customer_id = '11111111-1111-4111-8111-111111111111'
+ORDER BY amount, id;
 SQL
-  done
-  curl -fsS --max-time 5 "$bank/__admin/requests/count" \
-    -H 'Content-Type: application/json' -d '{"method":"POST","url":"/authorizations"}'
+    for service in customer bank
+    do
+      curl -fsS --max-time 5 "http://$(stack port "$service" 8080)/__admin/requests" |
+        python3 -c '
+import json, sys
+events = json.load(sys.stdin)["requests"]
+print(sys.argv[1], len(events))
+for event in reversed(events):
+    req = event["request"]
+    headers = {k.lower(): v for k, v in req["headers"].items()}
+    print(req["method"], req["url"], headers.get("x-correlation-id"), req.get("body", ""))' "$service"
+    done
+  }
+  submit() {
+    body=$(printf '{"customerId":"11111111-1111-4111-8111-111111111111","amount":%s,"currency":"BRL"}' "$3")
+    curl -isS --max-time 5 "$base/payments" \
+      -H "Authorization: Bearer $PLAYGROUND_TOKEN" -H "X-Correlation-ID: $1" \
+      -H "Idempotency-Key: $2" -H 'Content-Type: application/json' -d "$body"
+    inspect
+  }
+  inspect
+  submit invalid "$key_a" 0
+  submit authorize "$key_a" 1250
+  submit decline "$key_b" 9999
+  submit replay "$key_a" 1250
+  submit conflict "$key_a" 9999
 )
 ```
 
-Espere duas respostas 201 com o mesmo ID de pagamento, corpo e `Location`.
-Cada resposta devolve o ID de correlação da respectiva requisição. Cada
-consulta deve mostrar uma linha com esse ID de pagamento, o cliente de
-exemplo, `1250` centavos, `BRL` e `AUTHORIZED`. O histórico do banco deve
-indicar `"count": 1`. Filtre apenas pelo cliente para que um segundo pagamento
-com ID diferente também apareça.
+Compare cada resultado com a [sequência esperada](persistence.md#decisions).
+Após o 400 inicial, a consulta e os dois históricos continuam vazios. Anote
+os dois IDs distintos das respostas 201. A leitura deve mostrar `1250`
+centavos com `AUTHORIZED` e depois `9999` com `DECLINED`, ambos em BRL.
+Confira todas as linhas do cliente para que uma duplicata com um novo ID
+continue visível.
+
+A repetição devolve o corpo e o `Location` da primeira resposta 201. O
+conflito retorna 409. Cada resposta devolve o ID de correlação da respectiva
+requisição. As duas linhas e as duas chamadas em cada histórico devem
+permanecer inalteradas após as duas requisições.
 
 <a id="configuration"></a>
 ## Configure a gravação
