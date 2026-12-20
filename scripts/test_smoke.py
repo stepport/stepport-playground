@@ -3,6 +3,7 @@
 import io
 import json
 import unittest
+from http.client import IncompleteRead, RemoteDisconnected
 from unittest.mock import Mock, patch
 
 import smoke
@@ -49,6 +50,38 @@ class SmokeReceiptTest(unittest.TestCase):
         for profile in ("slow-headers", "slow-body", "streamed"):
             with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, "Missing pause"):
                 self.check(skip_delay=profile)
+
+
+class SmokeInterruptionTest(unittest.TestCase):
+    def check(self, broken=None):
+        def reply(req, timeout):
+            profile = req.selector.rsplit("/", 1)[1]
+            valid = profile != broken
+            if valid and profile == "disconnect":
+                raise RemoteDisconnected()
+            if valid and profile == "stall-headers":
+                raise TimeoutError()
+            response = io.BytesIO(b"FAIL" if broken == "fixed" else b"PAID")
+            response.status = 200
+            response.headers = {"Content-Length": "4"}
+
+            def read(size=None):
+                if profile == "truncated":
+                    raise IncompleteRead(b"PA" if valid else b"P", 2)
+                if valid and profile in ("stall-body", "stall-prefix") and size == 1:
+                    raise TimeoutError()
+                return io.BytesIO.read(response, size)
+
+            response.read = read
+            return response
+
+        smoke.check_interruptions(Mock(open=reply), "http://localhost", "test-token")
+
+    def test_expected_stage_and_recovery(self):
+        self.check()
+        for profile in ["disconnect", "truncated", "stall-headers", "stall-body", "stall-prefix", "fixed"]:
+            with self.subTest(profile=profile), self.assertRaises(ValueError):
+                self.check(profile)
 
 
 def event(event_id, method, path, status, body=None):

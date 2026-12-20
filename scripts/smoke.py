@@ -6,6 +6,7 @@ import os
 import subprocess
 import time
 import uuid
+from http.client import IncompleteRead
 from typing import NamedTuple
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -105,6 +106,49 @@ def check_receipts(local, base, token):
                 raise ValueError(f"Missing pause for {profile} receipt")
 
 
+def check_interruptions(local, base, token):
+    """Require failures at specific stages of an HTTP/1.1 exchange."""
+    def receipt(profile, timeout=5):
+        headers = {"Authorization": "Bearer " + token, "X-Correlation-ID": str(uuid.uuid4())}
+        return local.open(Request(base + "/test/receipt/" + profile, headers=headers), timeout=timeout)
+
+    for profile, expected in [("disconnect", ConnectionResetError), ("stall-headers", TimeoutError)]:
+        try:
+            with receipt(profile, timeout=1):
+                raise ValueError(f"Unexpected headers for {profile}")
+        except expected:
+            pass
+
+    with receipt("truncated") as response:
+        if (response.status != 200 or response.headers.get("Content-Length") != "4"
+                or "Transfer-Encoding" in response.headers):
+            raise ValueError("Missing declared length on truncated receipt")
+        try:
+            # Read exactly the declared length so http.client reports a short body.
+            response.read()
+        except IncompleteRead as err:
+            if err.partial != b"PA" or err.expected != 2:
+                raise ValueError("Unexpected receipt prefix or missing byte count") from None
+        else:
+            raise ValueError("Expected an incomplete receipt")
+
+    for profile, prefix in [("stall-body", b""), ("stall-prefix", b"PA")]:
+        with receipt(profile, timeout=1) as response:
+            if (response.status != 200 or response.headers.get("Content-Length") != "4"
+                    or response.read(len(prefix)) != prefix):
+                raise ValueError(f"Unexpected headers or prefix for {profile}")
+            try:
+                response.read(1)
+            except TimeoutError:
+                pass
+            else:
+                raise ValueError(f"Expected a blocked read for {profile}")
+
+    with receipt("fixed") as response:
+        if response.status != 200 or response.read(5) != b"PAID":
+            raise ValueError("Receipt failed after interruption")
+
+
 def run(*, directory=None, image=None, expected_id=None):
     project = "payments-" + uuid.uuid4().hex
     env = dict(os.environ, PLAYGROUND_PORT="0", CUSTOMER_PORT="0", BANK_PORT="0",
@@ -177,6 +221,7 @@ def verify(urls, token):
         raise ValueError("Unexpected health response")
 
     check_receipts(local, urls["playground"], token)
+    check_interruptions(local, urls["playground"], token)
     for service in expected:
         history(service)
 
@@ -246,7 +291,7 @@ def verify(urls, token):
     time.sleep(2)
     for service in expected:
         history(service)
-    print("Passed receipts, payments, replay, lifecycle, retries, notification and forbidden call checks.")
+    print("Passed receipts, interruptions, payments, replay, lifecycle, retries, notification and forbidden call checks.")
 
 
 if __name__ == "__main__":

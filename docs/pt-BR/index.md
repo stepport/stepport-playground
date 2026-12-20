@@ -116,8 +116,9 @@ Diretivas XML, inclusive DTDs, são rejeitadas.
 <a id="receipt"></a>
 ## Meça a entrega do recibo
 
-`GET /test/receipt/{profile}` retorna um recibo sintético com status 200 e
-`Content-Type: text/plain; charset=utf-8`. Use o token Bearer e o
+Os perfis de `GET /test/receipt/{profile}` abaixo retornam um recibo
+sintético com status 200 e `Content-Type: text/plain; charset=utf-8`.
+Use o token Bearer e o
 `X-Correlation-ID` da [criação](#payment). A resposta devolve o ID de
 correlação. Você pode testar essa rota sem criar um pagamento.
 
@@ -148,6 +149,48 @@ e tamanho declarado, observa pelo menos 200 ms de cada pausa em loopback e
 confere os históricos dos três mocks antes de criar pagamentos. Ao terminar,
 remove o próprio ambiente. [Fixe o SHA completo do commit testado](#isolation)
 ao compartilhar os resultados.
+
+<a id="interruptions"></a>
+## Reproduza respostas interrompidas
+
+Use a [rota autenticada de recibos](#receipt) diretamente via HTTP/1.1.
+Estes cinco perfis exigem GET. HEAD retorna 405. Um GET com outra versão
+do HTTP retorna 505 se chegar ao handler. Evite proxies que acumulem a
+resposta em buffer ao testar leituras individuais.
+
+| Perfil | O que o cliente observa |
+|---|---|
+| `disconnect` | O servidor fecha a conexão antes de enviar o status ou os headers. |
+| `truncated` | A resposta 200 declara quatro bytes. Só `PA` chega antes do fechamento da conexão. A leitura do corpo completo falha. |
+| `stall-headers` | Aguarda dois segundos antes de receber o status 200 e o corpo completo. |
+| `stall-body` | Recebe o status 200 e os headers, depois aguarda dois segundos pelo primeiro byte do corpo. |
+| `stall-prefix` | Recebe o status 200, os headers e `PA`, depois aguarda dois segundos por `ID`. |
+
+Os perfis com pausa declaram quatro bytes e completam `PAID` se o cliente
+mantiver a conexão. A desconexão cancela a espera. A pausa de dois segundos
+também permite entregar um recibo pendente durante o prazo de cinco segundos
+para o encerramento do servidor. Cada chamada é independente.
+
+O primeiro comando deve imprimir `PA` e falhar por timeout. Execute o
+segundo comando após esse erro para verificar a entrega do próximo
+recibo. O [teste de fumaça com Compose](../../scripts/smoke.py) verifica
+os cinco pontos de falha e a chamada bem-sucedida seguinte em um ambiente novo.
+
+```sh
+curl --http1.1 --no-buffer -i --max-time 1 "$base/test/receipt/stall-prefix" -H "$auth" -H "$trace"
+curl --http1.1 -fsS "$base/test/receipt/fixed" -H "$auth" -H "$trace"
+```
+
+O [teste de cancelamento no banco](../../internal/payments/cancellation_test.go)
+usa conexões reais de loopback e cancela o pagamento depois que o banco
+lê a requisição de autorização. O teste verifica se o banco detecta
+o cancelamento. Quem fez a chamada fica sem resposta ao pagamento.
+Na mesma instância, a repetição com a chave e os dados originais retorna
+502 com `INVALID_BANK_RESPONSE`. O banco pode já ter feito a cobrança.
+O Playground conserva esse resultado sem tentar outra autorização, gravar
+um pagamento ou notificar o cliente. Se o prazo do banco expirar, o serviço
+retorna 504 com `BANK_TIMEOUT`.
+[Reiniciar a instância](#isolation) apaga as chaves em memória.
 
 <a id="contract"></a>
 ## Contrato HTTP

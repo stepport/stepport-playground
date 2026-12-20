@@ -30,6 +30,7 @@ func serveReceipt(w http.ResponseWriter, r *http.Request) {
 
 	profile := r.PathValue("profile")
 	body := "PAID"
+	const pause = 400 * time.Millisecond
 	switch profile {
 	case "fixed", "slow-body", "streamed":
 	case "empty":
@@ -37,9 +38,12 @@ func serveReceipt(w http.ResponseWriter, r *http.Request) {
 	case "utf8":
 		body = "café"
 	case "slow-headers":
-		if !waitForReceipt(r.Context()) {
+		if !waitForReceipt(r.Context(), pause) {
 			return
 		}
+	case "disconnect", "truncated", "stall-headers", "stall-body", "stall-prefix":
+		serveInterruptedReceipt(w, r, profile)
+		return
 	default:
 		fail(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return
@@ -58,15 +62,62 @@ func serveReceipt(w http.ResponseWriter, r *http.Request) {
 	}
 	// Flush the headers alone or the first two bytes before starting the timer.
 	if profile == "slow-body" || profile == "streamed" {
-		if http.NewResponseController(w).Flush() != nil || !waitForReceipt(r.Context()) {
+		if http.NewResponseController(w).Flush() != nil || !waitForReceipt(r.Context(), pause) {
 			return
 		}
 	}
 	io.WriteString(w, body)
 }
 
-func waitForReceipt(ctx context.Context) bool {
-	timer := time.NewTimer(400 * time.Millisecond)
+// Keep deliberate connection failures confined to the authenticated test route.
+// HTTP/1.1 defines a short read by the declared length. HEAD has no such body.
+func serveInterruptedReceipt(w http.ResponseWriter, r *http.Request, profile string) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		fail(w, http.StatusMethodNotAllowed, "INVALID_REQUEST")
+		return
+	}
+	if r.ProtoMajor != 1 || r.ProtoMinor != 1 {
+		fail(w, http.StatusHTTPVersionNotSupported, "INVALID_REQUEST")
+		return
+	}
+	const pause = 2 * time.Second
+	switch profile {
+	case "disconnect":
+		// net/http closes the connection before sending any headers.
+		panic(http.ErrAbortHandler)
+	case "truncated":
+		w.Header().Set("Connection", "close")
+	case "stall-headers":
+		if !waitForReceipt(r.Context(), pause) {
+			return
+		}
+	}
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Length", "4")
+	w.WriteHeader(http.StatusOK)
+	switch profile {
+	case "truncated":
+		io.WriteString(w, "PA")
+	case "stall-headers":
+		io.WriteString(w, "PAID")
+	default:
+		remaining := "PAID"
+		if profile == "stall-prefix" {
+			if _, err := io.WriteString(w, "PA"); err != nil {
+				return
+			}
+			remaining = "ID"
+		}
+		if http.NewResponseController(w).Flush() == nil && waitForReceipt(r.Context(), pause) {
+			io.WriteString(w, remaining)
+		}
+	}
+}
+
+func waitForReceipt(ctx context.Context, pause time.Duration) bool {
+	timer := time.NewTimer(pause)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
