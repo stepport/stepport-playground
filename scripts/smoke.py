@@ -297,6 +297,10 @@ def progress_event(events, scope, number, status):
         remaining -= len(line)
         if remaining <= 0 or not line.endswith(b"\n"):
             raise ValueError("Incomplete or oversized payment event")
+        # The fixture uses LF only. A CR can end an SSE line even where
+        # the JSON decoder would accept it as whitespace.
+        if b"\r" in line:
+            raise ValueError("Unexpected carriage return in payment event")
         if line == b"\n":
             break
         key, separator, value = line[:-1].partition(b": ")

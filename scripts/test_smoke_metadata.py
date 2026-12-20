@@ -143,14 +143,16 @@ class ProgressTest(unittest.TestCase):
     def test_invalid_first_event_never_releases_or_reconnects(self):
         for index, body in enumerate([
             self.first[:-1], self.first.replace(b"id: scope-1\n", b""),
+            self.first.replace(b",\n", b",\r\r\n"), self.first.replace(b",\n", b",\r\n"),
             self.first.replace(b"scope-1", b"PRIVATE-1"), b"id: scope-1\n" + self.first,
             self.first.replace(b"payment", b"unknown"), self.first.replace(b"PENDING", b"\xff"),
             self.first.replace(b'"label"', b'"status"'), b"id: " + b"x" * 256 + b"\n\n",
         ]):
-            with self.subTest(case=index), self.assertRaises(ValueError) as failure:
-                self.run_progress(stream(body))
-            self.assertNotIn("PRIVATE", str(failure.exception))
-            self.assertIsNone(failure.exception.__context__)
+            with self.subTest(case=index):
+                with self.assertRaises(ValueError) as failure:
+                    self.run_progress(stream(body))
+                self.assertNotIn("PRIVATE", str(failure.exception))
+                self.assertIsNone(failure.exception.__context__)
 
     def test_incomplete_duplicate_foreign_or_skipped_event_stops_resume(self):
         for index, body in enumerate([
