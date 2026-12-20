@@ -103,11 +103,23 @@ IDs desconhecidos retornam 404 `REPORT_NOT_FOUND`.
   tarefa automática retorna 409 `REPORT_NOT_PENDING`. Sem liberação, a
   tarefa falha após seis segundos.
 
+Execute o cliente do smoke na raiz do repositório. Ele envia um único
+POST e aceita apenas um `Location` relativo que corresponda ao ID do corpo
+do 202. No mesmo serviço, confirma `PENDING` com GET, libera uma vez com
+PUT (204) e consulta a mesma URL com GET por até dois segundos. Outra
+tarefa, um redirecionamento ou uma resposta tardia fazem o teste falhar.
+A contagem exibida depende dos seus pagamentos. No ambiente descartável
+do smoke, o valor esperado é três.
+
 ```sh
-job=$(curl -fsS -X POST "$base/reports?mode=hold" -H "$auth" -H "$trace" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-curl -fsS "$base/reports/$job" -H "$auth" -H "$trace"
-curl -i -X PUT "$base/reports/$job" -H "$auth" -H "$trace"
-curl -fsS "$base/reports/$job" -H "$auth" -H "$trace"
+AUTH="$auth" TRACE="$trace" python3 -B - "$base" <<'PY'
+import os, sys
+from scripts.smoke import check_report, smoke_opener
+
+headers = dict(os.environ[key].split(": ", 1) for key in ("AUTH", "TRACE"))
+count = check_report(smoke_opener(), sys.argv[1], headers)
+print("COMPLETED", count)
+PY
 ```
 
 Cada handler permite 32 tarefas pendentes e 128 registros no total. Novas

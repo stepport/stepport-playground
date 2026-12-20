@@ -244,6 +244,8 @@ class SmokeHistoryTest(unittest.TestCase):
 
     def test_wrong_bank_request(self):
         self.assertEqual(smoke.check_history("bank", journal(self.charge), self.bank), ["charge"])
+        with self.assertRaisesRegex(ValueError, "received 2 calls"):
+            smoke.check_history("bank", journal(dict(self.charge, id="duplicate"), self.charge), self.bank)
         for changed in [{"method": "PUT"}, {"url": "/authorizations?unexpected=true"},
                         {"body": json.dumps(dict(self.body, amount=1251))},
                         {"body": json.dumps(dict(self.body, amount=1250.0))},

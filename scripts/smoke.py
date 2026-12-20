@@ -5,13 +5,14 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 import uuid
 from http.client import IncompleteRead
 from typing import NamedTuple
 from urllib.error import HTTPError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 CUSTOMER = "11111111-1111-4111-8111-111111111111"
 UNAVAILABLE = "22222222-2222-4222-8222-222222222222"
@@ -51,6 +52,19 @@ def unique_fields(pairs):
     if len(fields) != len(pairs):
         raise ValueError("Duplicate JSON field")
     return fields
+
+
+class NoRedirect(HTTPRedirectHandler):
+    # Surface the original status without parsing the redirect target,
+    # replaying a request or forwarding credentials.
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def smoke_opener():
+    return build_opener(ProxyHandler({}), NoRedirect())
 
 
 def route_template(request):
@@ -257,6 +271,55 @@ def check_attachment(local, base, headers, payment):
             raise ValueError("Unexpected upload receipt")
 
 
+def read_object(data):
+    """Decode a small JSON object without exposing parser errors or input."""
+    try:
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        value = None
+    if not isinstance(value, dict):
+        raise ValueError("Expected a valid JSON object")
+    return value
+
+
+def progress_heartbeat(events):
+    marker = b": heartbeat\n\n"
+    if events.headers.get("Content-Type") != "text/event-stream" or events.read(len(marker)) != marker:
+        raise ValueError("Missing payment stream heartbeat")
+
+
+def progress_event(events, scope, number, status):
+    """Read one complete payment event, leaving the next event untouched."""
+    fields, data = {}, []
+    remaining = 256
+    while True:
+        line = events.readline(remaining)
+        remaining -= len(line)
+        if remaining <= 0 or not line.endswith(b"\n"):
+            raise ValueError("Incomplete or oversized payment event")
+        # The fixture uses LF only. A CR can end an SSE line even where
+        # the JSON decoder would accept it as whitespace.
+        if b"\r" in line:
+            raise ValueError("Unexpected carriage return in payment event")
+        if line == b"\n":
+            break
+        key, separator, value = line[:-1].partition(b": ")
+        if not separator or key not in (b"event", b"id", b"data") or key in fields:
+            raise ValueError("Malformed payment event")
+        if key == b"data":
+            data.append(value)
+        else:
+            fields[key] = value
+
+    observed = fields.get(b"id")
+    if observed != f"{scope}-{number}".encode():
+        raise ValueError("Missing or out-of-sequence payment event ID")
+    if (fields.get(b"event") != b"payment" or len(data) != 2
+            or read_object(b"\n".join(data)) != {"status": status, "label": "café"}):
+        raise ValueError("Unexpected payment event")
+    return observed.decode("ascii")
+
+
 def check_progress(local, base, headers, send, history, expected):
     scope = str(uuid.uuid4())
     path = "/test/progress/" + scope
@@ -266,19 +329,25 @@ def check_progress(local, base, headers, send, history, expected):
         raise ValueError("Missing pending state")
     request = Request(base + path, headers=headers)
     with checked_open(local, request, 200, "Read progress", timeout=3) as events:
-        first = [events.readline(256) for _ in range(7)]
-        if (first[2] != f"id: {scope}-1\n".encode() or b"PENDING" not in first[4] or first[-1] != b"\n"):
-            raise ValueError("Missing pending event before release")
+        progress_heartbeat(events)
+        pending = progress_event(events, scope, 1, "PENDING")
     history("customer")
     history("bank")
-    resumed = Request(base + path, headers={**headers, "Last-Event-ID": scope + "-1"})
+    resumed = Request(base + path, headers={**headers, "Last-Event-ID": pending})
     with checked_open(local, resumed, 200, "Resume progress", timeout=3) as events:
+        progress_heartbeat(events)
         if send("Release payment", path, 201, headers, method="PUT")["status"] != "DECLINED":
             raise ValueError("Unexpected payment decision")
-        tail = events.read(1024)
-        if (b"PENDING" in tail or tail.count(b"PROCESSING") != 1 or tail.count(b"DECLINED") != 1
-                or tail.index(b"PROCESSING") > tail.index(b"DECLINED")):
-            raise ValueError("Unexpected events after resume")
+        progress_event(events, scope, 2, "PROCESSING")
+        terminal = progress_event(events, scope, 3, "DECLINED")
+        # The fixture deliberately ends with one unterminated data line.
+        tail = b"data: incomplete\n"
+        if events.read(len(tail) + 1) != tail:
+            raise ValueError("Unexpected data after the terminal payment event")
+    finished = Request(base + path, headers={**headers, "Last-Event-ID": terminal})
+    with checked_open(local, finished, 204, "Resume terminal progress", timeout=3) as response:
+        if response.read(1):
+            raise ValueError("Expected an empty terminal response")
     expected["customer"].append(Call("GET", "/customers/" + CUSTOMER, 200, scope))
     expected["bank"].append(Call("POST", "/authorizations", 200, scope, body))
 
@@ -326,6 +395,51 @@ def run(*, directory=None, image=None, expected_id=None):
         compose("down", "--volumes", *cleanup)
 
 
+def report_body(response):
+    data = response.read(1025)
+    if len(data) > 1024:
+        raise ValueError("Oversized report response")
+    return read_object(data)
+
+
+def check_report(local, base, headers):
+    """Submit once, then follow only the validated same-service Location."""
+    submit = Request(base + "/reports?mode=hold", headers=headers, method="POST")
+    with checked_open(local, submit, 202, "Submit report") as response:
+        locations = response.headers.get_all("Location", [])
+        pending = report_body(response)
+    job = pending.get("id")
+    if (not isinstance(job, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job)
+            or locations != ["/reports/" + job] or pending != {"id": job, "status": "PENDING"}):
+        raise ValueError("Invalid report Location or pending report")
+
+    target = base + locations[0]
+    with checked_open(local, Request(target, headers=headers), 200, "Check pending report") as response:
+        if report_body(response) != pending:
+            raise ValueError("Report changed before release")
+    release = Request(target, headers=headers, method="PUT")
+    with checked_open(local, release, 204, "Release report") as response:
+        if response.read(1):
+            raise ValueError("Expected an empty report release response")
+
+    deadline = time.monotonic() + 2
+    while (remaining := deadline - time.monotonic()) > 0:
+        poll = Request(target, headers=headers)
+        with checked_open(local, poll, 200, "Poll report", timeout=remaining) as response:
+            result = report_body(response)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if result != pending:
+            count = result.get("count")
+            if (type(count) is not int or count < 0
+                    or result != {"id": job, "status": "COMPLETED", "count": count}):
+                raise ValueError("Unexpected report result")
+            return count
+        time.sleep(min(0.01, remaining))
+    raise ValueError("Report did not complete before the deadline")
+
+
 def check_semantics(local, base, headers, send, selected, listing):
     with checked_open(local, Request(base + selected, headers=headers), 200, "Read validator") as res:
         tag = res.headers["ETag"]
@@ -350,18 +464,7 @@ def check_semantics(local, base, headers, send, selected, listing):
     if first["items"] + second["items"] != listing or len(first["items"]) != 1 or second["nextCursor"] != "":
         raise ValueError("Paged payments differ from the original list")
 
-    report = send("Submit report", "/reports?mode=hold", 202, headers, method="POST")
-    status = "/reports/" + report["id"]
-    if report["status"] != "PENDING" or send("Check pending report", status, 200, headers) != report:
-        raise ValueError("Report advanced before release")
-    send("Release report", status, 204, headers, method="PUT")
-    deadline = time.monotonic() + 2
-    while time.monotonic() < deadline:
-        report = send("Poll report", status, 200, headers)
-        if report["status"] != "PENDING":
-            break
-        time.sleep(0.01)
-    if report["status"] != "COMPLETED" or report["count"] != 3:
+    if check_report(local, base, headers) != 3:
         raise ValueError("Missing payment snapshot")
 
     conditional = {**headers, "If-Match": tag}
@@ -372,7 +475,7 @@ def check_semantics(local, base, headers, send, selected, listing):
 
 
 def verify(urls, token):
-    local = build_opener(ProxyHandler({}))
+    local = smoke_opener()
 
     def send(operation, path, status, headers=None, body=None, service="playground", method=None):
         data = json.dumps(body).encode() if body else None
