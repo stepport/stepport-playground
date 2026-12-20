@@ -7,9 +7,10 @@ use the default ports.
 
 Try a payment against a Go service and two independent WireMock instances.
 Use synthetic data only. Payments live in memory for the life of one server.
-You can also [record each creation in PostgreSQL](postgresql.md#overview)
-or [check the payment ID and key expiry in Redis](redis.md#overview).
-See the [standalone checks and proposed storage examples](persistence.md#overview).
+You can also [record each creation in PostgreSQL](postgresql.md#overview),
+[check the payment ID and key expiry in Redis](redis.md#overview) or
+[cache completed reports in Redis](persistence.md#reports).
+Run the [standalone checks](persistence.md#baseline) separately.
 The service has no dependency on StepPort.
 
 Try [live progress, exports, binary receipts and uploads](streams.md#overview).
@@ -327,8 +328,8 @@ Use Go 1.26 and two compatible HTTP services. To reuse the bundled mocks,
 stop the previous stack with `docker compose down`, then run
 `docker compose up --wait customer bank`. Optional settings include
 `LISTEN_ADDR`, `BANK_TIMEOUT` and `NOTIFICATION_URL` (notification base URL).
-To test storage, choose either [`PLAYGROUND_POSTGRES_URL`](postgresql.md#configuration)
-or the [Redis settings](redis.md#configuration).
+To test storage, choose one profile among [PostgreSQL](postgresql.md#configuration),
+[Redis payment replay](redis.md#configuration) and [Redis reports](persistence.md#report-settings).
 Keep the service on a trusted test network.
 
 ```sh

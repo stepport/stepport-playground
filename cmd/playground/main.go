@@ -42,6 +42,7 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 	}
 	server.RegisterOnShutdown(handler.StopStreams)
+	server.RegisterOnShutdown(handler.StopReports)
 	log.Printf("Listening on %s", addr)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err = serve(ctx, &server)
@@ -54,14 +55,18 @@ func main() {
 
 func newHandler() (*payments.Handler, error) {
 	cfg := payments.Config{
-		CustomerURL:         os.Getenv("CUSTOMER_URL"),
-		BankURL:             os.Getenv("BANK_URL"),
-		NotificationURL:     os.Getenv("NOTIFICATION_URL"),
-		PostgresURL:         os.Getenv("PLAYGROUND_POSTGRES_URL"),
-		RedisAddr:           os.Getenv("PLAYGROUND_REDIS_ADDR"),
-		RedisRunID:          os.Getenv("PLAYGROUND_REDIS_RUN_ID"),
-		RedisWriterPassword: os.Getenv("PLAYGROUND_REDIS_WRITER_PASSWORD"),
-		Token:               os.Getenv("PLAYGROUND_TOKEN"),
+		CustomerURL:               os.Getenv("CUSTOMER_URL"),
+		BankURL:                   os.Getenv("BANK_URL"),
+		NotificationURL:           os.Getenv("NOTIFICATION_URL"),
+		PostgresURL:               os.Getenv("PLAYGROUND_POSTGRES_URL"),
+		RedisAddr:                 os.Getenv("PLAYGROUND_REDIS_ADDR"),
+		RedisRunID:                os.Getenv("PLAYGROUND_REDIS_RUN_ID"),
+		RedisWriterPassword:       os.Getenv("PLAYGROUND_REDIS_WRITER_PASSWORD"),
+		ReportRedisAddr:           os.Getenv("PLAYGROUND_REPORT_REDIS_ADDR"),
+		ReportRedisRunID:          os.Getenv("PLAYGROUND_REPORT_REDIS_RUN_ID"),
+		ReportRedisWriterPassword: os.Getenv("PLAYGROUND_REPORT_REDIS_WRITER_PASSWORD"),
+		ReportRedisTTLSeconds:     os.Getenv("PLAYGROUND_REPORT_REDIS_TTL_SECONDS"),
+		Token:                     os.Getenv("PLAYGROUND_TOKEN"),
 	}
 	if raw := os.Getenv("BANK_TIMEOUT"); raw != "" {
 		timeout, err := time.ParseDuration(raw)

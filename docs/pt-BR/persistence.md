@@ -2,10 +2,9 @@
 # Verifique os efeitos de um pagamento
 
 Execute as [verificações atuais](#baseline) para comparar as respostas HTTP
-com observações independentes em cada banco de dados. O [cache de relatórios](#reports)
-e o [histórico de pagamentos com decisões distintas](#decisions) descrevem
-verificações propostas na [issue #55](https://github.com/stepport/stepport-playground/issues/55).
-O serviço ainda mantém os relatórios em memória.
+com observações independentes em cada banco de dados. O [cache de relatórios
+no Redis](#reports) é opcional. O [histórico de pagamentos com decisões distintas](#decisions)
+continua sendo uma proposta de verificação no PostgreSQL.
 
 <a id="baseline"></a>
 ## Execute as verificações atuais separadamente
@@ -14,22 +13,23 @@ Na raiz do repositório, use Go 1.26, Python 3.12 e Docker Compose v2
 com `--wait`. Execute um comando por vez.
 
 ```sh
-go test -count=1 -run '^TestRedisConfiguration$' ./cmd/playground
+go test -count=1 -run '^TestRedis(Report)?Configuration$' ./cmd/playground
 python3 -B scripts/smoke.py
 python3 -B scripts/postgresql.py
 python3 -B scripts/redis_replay.py
+python3 -B scripts/redis_reports.py
 ```
 
-O [teste de configuração](../../cmd/playground/main_test.go) verifica se a
-ativação simultânea do PostgreSQL e do Redis impede a inicialização. O
+Os [testes de configuração](../../cmd/playground/main_test.go) verificam se a
+ativação simultânea de perfis de persistência impede a inicialização. O
 [teste de fumaça](../../scripts/smoke.py) usa o armazenamento padrão em
 memória. Ele verifica a repetição e um relatório com três pagamentos.
 Cada script Python cria seu próprio projeto Compose com portas temporárias
 e remove os recursos ao sair. Use dados sintéticos, mantenha as credenciais
 fora dos logs e repita o teste com um novo projeto.
 
-Cada script de persistência cria um pagamento de 1250 centavos em BRL e
-repete o mesmo `POST /payments` na mesma instância com a chave de idempotência
+Os scripts de repetição do PostgreSQL e do Redis criam, cada um, um pagamento
+de 1250 centavos em BRL e repetem o mesmo `POST /payments` na mesma instância com a chave de idempotência
 original e um novo ID de correlação. Espere duas respostas 201 com o mesmo
 ID de pagamento, corpo e `Location`. Cada uma devolve o próprio ID de
 correlação. Confira nos históricos do WireMock se houve uma única consulta
@@ -52,24 +52,37 @@ o `PEXPIRETIME` inicial deve estar entre essas duas medições acrescidas de
 compare os instantes absolutos de expiração.
 
 <a id="reports"></a>
-## Proposta de cache Redis para relatórios concluídos
+## Verifique relatórios concluídos no Redis
 
-Use um perfil opcional separado com um novo UUID por execução e contas
-dedicadas de leitura e escrita restritas às chaves de relatórios daquela
-execução. Preserve o [contrato HTTP de relatórios](semantics.md#reports) e
-o registro de pagamento de 60 segundos. A validade do cache é configurável
-em segundos inteiros positivos. O exemplo usa 120 segundos a partir da
-gravação no Redis, independentemente da validade do recurso de status HTTP.
+Na raiz do repositório, execute os [testes do serviço](../../internal/payments/redis_report_test.go)
+e a [verificação independente](../../scripts/redis_reports.py). Como na
+[CI](../../.github/workflows/playground.yml), repita a verificação em um novo projeto.
+A cada execução, o script compila o Playground localmente, gera credenciais
+novas e usa portas dinâmicas de loopback. Ele remove apenas o próprio projeto
+Compose, seus volumes e imagens locais, mesmo após uma inicialização parcial.
 
-1. Comece com exatamente dois pagamentos em memória. Envie um único
+```sh
+go test -count=1 -run '^TestRedisReport' ./cmd/playground ./internal/payments
+python3 -B scripts/redis_reports.py
+python3 -B scripts/redis_reports.py
+```
+
+A verificação segue o [contrato HTTP de relatórios](semantics.md#reports).
+O resultado esperado vem do ID obtido na submissão e dos pagamentos criados
+pelo script. As leituras por HTTP e pelo Redis devem corresponder a esse
+resultado de forma independente.
+
+1. Crie dois pagamentos em BRL para o [cliente de exemplo](index.md#payment),
+   um autorizado de 1250 centavos e um recusado de 9999. Envie um único
    `POST /reports?mode=hold` vazio. Salve o campo `id` do corpo da resposta
    202 como `reportId` opaco. Confira se o `Location` relativo é `/reports/<reportId>`.
    Use o ID sem alterações em `playground:<runId>:reports:<reportId>`.
-2. Confirme `PENDING` e a ausência da chave. Adicione um terceiro pagamento
+2. Confirme `PENDING` e a ausência da chave. Adicione um pagamento de 2000 centavos
    e libere a mesma tarefa uma vez com um PUT vazio antes do prazo de seis
    segundos. O 204 confirma a liberação. Consulte apenas a URL original com
-   GET, com um prazo final. Antes de expor `COMPLETED`, a tarefa deve
-   confirmar uma única gravação atômica da string JSON e de sua expiração.
+   GET por até três segundos. Antes de expor `COMPLETED`, a tarefa tem
+   500 ms para conectar, autenticar e confirmar uma única gravação atômica
+   com `SET <key> <json> NX PX 120000`.
 3. Leia a chave exata e compare o valor decodificado e o resultado HTTP com
    o objeto esperado abaixo, substituindo o ID pelo da tarefa enviada. A
    contagem corresponde aos dois pagamentos presentes no momento da submissão.
@@ -78,11 +91,44 @@ gravação no Redis, independentemente da validade do recurso de status HTTP.
 {"id":"<reportId>","status":"COMPLETED","count":2}
 ```
 
-Verifique a expiração inicial com a hora do Redis logo antes da liberação e
-na primeira leitura, usando 120.000 ms. Novos GETs e um segundo PUT (409)
-devem preservar o valor, a expiração e a contagem de chamadas ao banco.
-Um novo relatório deve contar três pagamentos. Confira as tentativas de
-gravação de forma independente nos testes do serviço.
+Como `report_reader`, consulte a hora do Redis logo antes da liberação.
+Use uma única transação com `GET`, `PEXPIRETIME` e `TIME` no primário para
+ler o primeiro resultado. Em milissegundos Unix, a expiração absoluta deve
+estar no futuro e entre as duas medições do servidor acrescidas de 120.000 ms,
+incluindo os limites. Mais dois GETs HTTP e um segundo PUT (409) devem
+preservar o valor exato e a expiração absoluta. Após forçar a expiração
+com a conta de teste, o GET ainda retorna o relatório concluído.
+Nem o GET nem o PUT recriam a chave. Um novo relatório conta três pagamentos.
+Os históricos do WireMock devem continuar mostrando apenas três consultas
+ao cliente e três chamadas ao banco.
+
+<a id="report-settings"></a>
+### Configure o cache opcional de relatórios
+
+O [arquivo adicional do Compose](../../compose.redis-reports.yaml) inclui
+um [primário Redis](../../redis/Dockerfile) privado, sem porta publicada nem
+persistência. Use dados sintéticos em uma rede de testes confiável. Para
+executar o [binário fora do Docker](index.md#external), defina as quatro
+variáveis em conjunto. Deixar todas vazias desativa o cache. Configurações
+parciais ou a combinação desse perfil com o PostgreSQL ou a
+[repetição de pagamentos no Redis](redis.md#configuration) impedem a inicialização.
+
+| Variável do serviço | Valor |
+|---|---|
+| `PLAYGROUND_REPORT_REDIS_ADDR` | Host e porta do primário, `redis:6379` no Compose |
+| `PLAYGROUND_REPORT_REDIS_RUN_ID` | Novo UUID em minúsculas compartilhado com o ambiente Redis de teste |
+| `PLAYGROUND_REPORT_REDIS_WRITER_PASSWORD` | Senha de `report_writer`, com permissão apenas para `SET` nas chaves de relatórios desta execução |
+| `PLAYGROUND_REPORT_REDIS_TTL_SECONDS` | Segundos inteiros de 1 a 86400, contados a partir da gravação. O script usa 120 |
+
+Forneça apenas ao contêiner Redis `PLAYGROUND_REPORT_REDIS_READER_PASSWORD`
+para a conta de leitura restrita `report_reader` e `PLAYGROUND_REPORT_REDIS_FIXTURE_PASSWORD`
+para a conta de teste. Gere três senhas distintas de 32 a 64 caracteres
+hexadecimais em minúsculas. Mantenha as credenciais e a configuração expandida
+do Compose fora dos logs. A validade do cache independe da validade de dois
+minutos do status HTTP e dos 60 segundos fixos da repetição de pagamentos.
+
+<a id="report-failures"></a>
+### Interprete as falhas
 
 | Caso | Observação exigida |
 |---|---|
@@ -91,8 +137,12 @@ gravação de forma independente nos testes do serviço.
 | Perda da confirmação ou cancelamento após o envio da gravação | Não sinalize sucesso nem repita a gravação. A tarefa chega a `FAILED` se ainda estiver disponível. Pode haver zero ou um resultado. Considere a verificação falha e inspecione a chave exata antes de remover o ambiente. |
 
 Uma leitura negada, incompleta ou com prazo esgotado não comprova ausência.
-Confirme que um registro alheio ao teste permaneceu intacto e remova apenas
-os recursos do projeto descartável.
+O script verifica se a conta de leitura está impedida de escrever e se as
+contas de leitura e escrita não têm acesso às chaves de outra execução nem
+às de pagamentos. Ele verifica um registro alheio ao teste antes de interromper
+o Redis. A próxima leitura no Redis deve falhar enquanto o relatório continua
+disponível por HTTP. Ao compartilhar resultados, registre o [SHA completo
+do commit após o merge](index.md#isolation) e a execução bem-sucedida da CI.
 
 <a id="decisions"></a>
 ## Proposta de verificação de duas decisões no PostgreSQL

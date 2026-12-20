@@ -21,13 +21,15 @@ const maxBody = 64 << 10
 const defaultTimeout = 500 * time.Millisecond
 
 // Config sets dependency URLs and caller credentials. A zero BankTimeout uses 500 ms.
-// Leave both optional stores unset for in-memory payments.
+// Leave the optional stores unset for in-memory payments and reports.
 type Config struct {
-	CustomerURL, BankURL, NotificationURL      string
-	PostgresURL                                string
-	RedisAddr, RedisRunID, RedisWriterPassword string
-	Token                                      string
-	BankTimeout                                time.Duration
+	CustomerURL, BankURL, NotificationURL            string
+	PostgresURL                                      string
+	RedisAddr, RedisRunID, RedisWriterPassword       string
+	ReportRedisAddr, ReportRedisRunID                string
+	ReportRedisWriterPassword, ReportRedisTTLSeconds string
+	Token                                            string
+	BankTimeout                                      time.Duration
 }
 
 // Handler serves payments and owns their state and notification workers.
@@ -76,10 +78,20 @@ func New(cfg Config) (*Handler, error) {
 		bankTimeout: cfg.BankTimeout,
 		token:       cfg.Token,
 	}
-	if cfg.RedisAddr != "" || cfg.RedisRunID != "" || cfg.RedisWriterPassword != "" {
-		if cfg.PostgresURL != "" {
-			return nil, errors.New("choose either Redis or PostgreSQL for this run")
+	replay := cfg.RedisAddr != "" || cfg.RedisRunID != "" || cfg.RedisWriterPassword != ""
+	reports := cfg.ReportRedisAddr != "" || cfg.ReportRedisRunID != "" ||
+		cfg.ReportRedisWriterPassword != "" || cfg.ReportRedisTTLSeconds != ""
+	if replay && reports || (replay || reports) && cfg.PostgresURL != "" {
+		return nil, errors.New("choose only one of Redis replay, Redis reports or PostgreSQL for this run")
+	}
+	if reports {
+		write, err := redisReportWriter(cfg)
+		if err != nil {
+			return nil, err
 		}
+		s.reports.write = write
+	}
+	if replay {
 		write, err := redisWriter(cfg.RedisAddr, cfg.RedisRunID, cfg.RedisWriterPassword)
 		if err != nil {
 			return nil, err
