@@ -79,8 +79,9 @@ resultado de forma independente.
    202 como `reportId` opaco. Confira se o `Location` relativo é `/reports/<reportId>`.
    Use o ID sem alterações em `playground:<runId>:reports:<reportId>`.
 2. Confirme `PENDING` e a ausência da chave. Adicione um pagamento de 2000 centavos
-   e libere a mesma tarefa uma vez com um PUT vazio antes do prazo de seis
-   segundos. O 204 confirma a liberação. Consulte apenas a URL original com
+   e repita as duas verificações. Libere a mesma tarefa uma vez com um PUT
+   vazio antes do prazo de seis segundos. O 204 confirma a liberação.
+   Consulte apenas a URL original com
    GET por até três segundos. Antes de expor `COMPLETED`, a tarefa tem
    500 ms para conectar, autenticar e confirmar uma única gravação atômica
    com `SET <key> <json> NX PX 120000`.
@@ -97,11 +98,39 @@ Use uma única transação com `GET`, `PEXPIRETIME` e `TIME` no primário para
 ler o primeiro resultado. Em milissegundos Unix, a expiração absoluta deve
 estar no futuro e entre as duas medições do servidor acrescidas de 120.000 ms,
 incluindo os limites. Mais dois GETs HTTP e um segundo PUT (409) devem
-preservar o valor exato e a expiração absoluta. Após forçar a expiração
-com a conta de teste, o GET ainda retorna o relatório concluído.
-Nem o GET nem o PUT recriam a chave. Um novo relatório conta três pagamentos.
-Os históricos do WireMock devem continuar mostrando apenas três consultas
-ao cliente e três chamadas ao banco.
+preservar o valor exato e a expiração absoluta.
+
+Solicite um relatório automático enquanto a primeira chave ainda estiver
+válida. O ID deve ser diferente e a contagem deve ser três tanto por HTTP
+quanto no Redis. Consulte o primeiro ID de novo. A contagem deve continuar
+em dois e a expiração deve ser a original. Force a expiração apenas da
+primeira chave. O GET ainda retorna esse relatório e nem o GET nem o PUT
+recriam a chave. Após os testes de falha, confira se o segundo resultado e
+sua expiração permanecem iguais. Os históricos completos do WireMock devem
+mostrar exatamente as mesmas três consultas ao cliente e três chamadas ao banco.
+
+<a id="report-timing"></a>
+### Verifique os prazos e o encerramento
+
+O script envia uma tarefa com `mode=fail` e mantém outra retida sem liberá-la.
+Só uma resposta `PENDING` para a mesma tarefa permite outro GET. Cada GET
+usa o tempo restante até o prazo medido por um relógio monotônico. Reserve
+três segundos para a primeira tarefa e nove para a segunda, já incluídos os
+seis segundos de retenção. Ambas devem chegar a `FAILED` sem contagem.
+Confira a chave exata antes e depois de um PUT tardio (409). Ela deve estar
+ausente nas duas leituras. Esgotar o prazo ou perder a conexão não comprova
+que o relatório falhou.
+
+A ausência da chave descreve apenas o instante da leitura. Uma leitura final
+também pode ocultar uma segunda gravação rejeitada por `NX`. Os testes em
+Go contam diretamente as tentativas de gravação e as tarefas com uma função
+de gravação controlada e o relógio virtual de `testing/synctest`. Um
+nanossegundo antes do fim do prazo, libere uma tarefa e, em um teste
+separado, deixe outra sem liberação. Só a tarefa liberada tenta gravar.
+Enquanto a confirmação está bloqueada, as consultas ainda retornam `PENDING`
+e não iniciam novas tarefas. O encerramento cancela essa gravação e descarta
+a tarefa retida e a automática sem aguardar seus temporizadores. Nenhuma
+rotina de relatório continua ativa.
 
 <a id="report-settings"></a>
 ### Configure o cache opcional de relatórios

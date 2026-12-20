@@ -3,7 +3,7 @@
 import json
 import subprocess
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 import uuid
 
 import redis_reports
@@ -23,7 +23,7 @@ class ReportRunnerTest(unittest.TestCase):
 
             def verify(urls, token, run_id, query, stop_redis):
                 query("GET PRIVATE")
-                return redis_reports.REQUIRED - {"failed"}
+                return redis_reports.REQUIRED - {"unreleased"}
 
             with self.subTest(step=step, error=error), patch("subprocess.run", side_effect=execute) as run, \
                     patch("redis_reports.verify", side_effect=verify), self.assertRaises(error) as failure:
@@ -121,3 +121,41 @@ class ReportResultTest(unittest.TestCase):
         with patch("redis_reports.time.monotonic", side_effect=[0, 0, 3.001]), \
                 self.assertRaisesRegex(ValueError, "deadline"):
             redis_reports.poll(Mock(return_value=self.expected), "job_7", self.expected)
+
+    def test_only_get_repeats_until_the_unreleased_job_fails(self):
+        pending = {"id": "job_7", "status": "PENDING"}
+        failed = {"id": "job_7", "status": "FAILED"}
+        send = Mock(side_effect=[pending, pending, pending, failed, {"code": "REPORT_NOT_PENDING"}])
+        query = self.reader("", -2)
+        with patch("redis_reports.time.monotonic", side_effect=[0, 0, 1, 6, 7]), \
+                patch("redis_reports.time.sleep"):
+            redis_reports.check_failed_job(send, query, "run:", "hold")
+        self.assertEqual(send.call_args_list, [
+            call("POST", "/reports?mode=hold", 202),
+            call("GET", "/reports/job_7", 200),
+            call("GET", "/reports/job_7", 200, timeout=9),
+            call("GET", "/reports/job_7", 200, timeout=3),
+            call("PUT", "/reports/job_7", 409),
+        ])
+        self.assertEqual(query.call_args_list, [
+            call("MULTI\nGET run:job_7\nPEXPIRETIME run:job_7\nTIME\nEXEC")
+        ] * 3)
+
+    def test_timeout_or_poll_failure_never_triggers_release(self):
+        pending = {"id": "job_7", "status": "PENDING"}
+        for last, failure in [(pending, ValueError), (ConnectionError(), ConnectionError),
+                              (KeyboardInterrupt(), KeyboardInterrupt)]:
+            send = Mock(side_effect=[pending, pending, pending, last])
+            with self.subTest(failure=failure), \
+                    patch("redis_reports.time.monotonic", side_effect=[0, 0, 1, 8, 9]), \
+                    patch("redis_reports.time.sleep"), self.assertRaises(failure):
+                redis_reports.check_failed_job(send, self.reader("", -2), "run:", "hold")
+            self.assertEqual([c.args[0] for c in send.call_args_list], ["POST", "GET", "GET", "GET"])
+            self.assertEqual(send.call_args.kwargs["timeout"], 1)
+
+    def test_failure_with_a_cached_result_cannot_pass(self):
+        send = Mock(side_effect=[{"id": "job_7", "status": "PENDING"},
+                                 {"id": "job_7", "status": "FAILED"}])
+        with self.assertRaisesRegex(ValueError, "absent report"):
+            redis_reports.check_failed_job(send, self.reader(self.encoded, 220000), "run:", "fail")
+        self.assertEqual([c.args[0] for c in send.call_args_list], ["POST", "GET"])

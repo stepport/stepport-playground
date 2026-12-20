@@ -73,8 +73,9 @@ the script. Both HTTP and Redis must match it independently.
    Save the 202 body's `id` field as the opaque `reportId`. Verify that the relative
    `Location` is `/reports/<reportId>`. Use the ID unchanged in
    `playground:<runId>:reports:<reportId>`.
-2. Confirm `PENDING` and a missing key. Add a payment for 2000 centavos, then release
-   the same job once with an empty PUT before the six-second deadline.
+2. Confirm `PENDING` and a missing key. Add a payment for 2000 centavos and
+   repeat both checks. Release the same job once with an empty PUT before
+   the six-second deadline.
    The 204 acknowledges release. Poll only the original URL with GET,
    for up to three seconds. The worker has 500 ms to connect, authenticate
    and confirm one atomic `SET <key> <json> NX PX 120000` before exposing
@@ -92,9 +93,34 @@ with `GET`, `PEXPIRETIME` and `TIME` on the primary for the first result.
 In Unix milliseconds, the absolute expiry must be in the future and between
 the two server timestamps plus 120,000 ms, inclusive. Two more HTTP GETs
 and a second PUT (409) must preserve the exact value and absolute expiry.
-After the fixture forces expiry, GET still returns the completed report.
-Neither GET nor PUT recreates the key. A new report counts three payments.
-The WireMock journals must still show only three customer and three bank calls.
+
+Submit a new automatic report while the first key is still live. Its ID
+must differ and its count must be three in both HTTP and Redis. Check the
+first ID again. It must still have a count of two and its original expiry.
+Force only the first key to expire. GET still returns that report and
+neither GET nor PUT recreates the key. After the failure checks, the second
+result and expiry must still match. The complete WireMock journals must
+show exactly the same three customer lookups and three bank calls.
+
+<a id="report-timing"></a>
+### Verify timeouts and shutdown
+
+The script submits one `mode=fail` job and holds another without releasing
+it. Only a matching `PENDING` response permits another GET. Each GET uses
+the time left on a monotonic deadline. Allow three seconds for the first
+job and nine for the second, including the six-second hold. Both must reach
+`FAILED` without a count. Check the exact key before and after a late PUT
+(409). It must be absent both times. Neither a timeout nor a lost connection
+counts as a failed report.
+
+A missing key describes only that instant. A final read could also hide
+a second write rejected by `NX`. The Go tests count write attempts and jobs
+directly with a controlled writer and the virtual clock in `testing/synctest`.
+One nanosecond before the hold deadline, release one job and leave another
+unreleased in a separate test. Only the released job attempts a write.
+While confirmation is blocked, polls still see `PENDING` and start no new
+jobs. Shutdown cancels that write and discards the held and automatic jobs
+without waiting for their timers. No workers remain.
 
 <a id="report-settings"></a>
 ### Configure the optional report cache
