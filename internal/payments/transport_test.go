@@ -32,6 +32,9 @@ func TestTransportRoutes(t *testing.T) {
 	api := transportAPI(t)
 	for _, route := range []struct{ method, path string }{
 		{"GET", "/test/cookies"}, {"GET", "/test/redirect"}, {"POST", "/test/xml"}, {"GET", "/test/receipt/fixed"},
+		{"POST", "/test/progress/check"}, {"GET", "/test/progress/check"}, {"PUT", "/test/progress/check"},
+		{"GET", "/test/exports/check?format=ndjson"}, {"PUT", "/test/exports/check"},
+		{"GET", "/test/binary/receipt"}, {"GET", "/test/binary/corrupt"}, {"POST", "/payments/test/attachments"},
 	} {
 		r := request(route.method, route.path, "")
 		r.Header.Del("Authorization")

@@ -7,6 +7,7 @@ de cada servidor. Você também pode [registrar cada criação no PostgreSQL](po
 ou [verificar o ID de um pagamento e a expiração da chave no Redis](redis.md#overview).
 O serviço não depende do StepPort.
 
+Experimente [eventos em tempo real, exportações, recibos binários e anexos](streams.md#overview).
 Veja como [verificar imagens versionadas e restaurar uma versão anterior](release.md).
 
 <a id="run"></a>
@@ -215,7 +216,7 @@ para esgotar as duas tentativas.
 | 401 | `UNAUTHORIZED` | Token ausente ou inválido. Inclui o desafio Bearer |
 | 404 | `PAYMENT_NOT_FOUND` | ID de pagamento desconhecido |
 | 409 | `IDEMPOTENCY_CONFLICT`, `NOT_AUTHORIZED`, `ALREADY_REFUNDED` | Chave reutilizada com dados diferentes ou estorno inválido |
-| 415 | `UNSUPPORTED_MEDIA_TYPE` | A rota exige JSON ou XML |
+| 415 | `UNSUPPORTED_MEDIA_TYPE` | A rota exige JSON, XML ou formulário multipart |
 | 422 | `CUSTOMER_NOT_FOUND` | O serviço de clientes retornou 404. O banco não foi chamado |
 | 502 | `INVALID_CUSTOMER_RESPONSE`, `INVALID_BANK_RESPONSE` | Dependência indisponível, status inesperado ou corpo inválido |
 | 503 | `CUSTOMER_UNAVAILABLE` | O serviço de clientes retornou 503 duas vezes. O banco não foi chamado |
