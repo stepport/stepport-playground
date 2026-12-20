@@ -3,8 +3,8 @@
 
 Execute as [verificações atuais](#baseline) para comparar as respostas HTTP
 com observações independentes em cada banco de dados. O [cache de relatórios
-no Redis](#reports) é opcional. O [histórico de pagamentos com decisões distintas](#decisions)
-continua sendo uma proposta de verificação no PostgreSQL.
+no Redis](#reports) é opcional. A [verificação no PostgreSQL](#decisions)
+acompanha duas decisões distintas para o mesmo cliente.
 
 <a id="baseline"></a>
 ## Execute as verificações atuais separadamente
@@ -34,13 +34,14 @@ original e um novo ID de correlação. Espere duas respostas 201 com o mesmo
 ID de pagamento, corpo e `Location`. Cada uma devolve o próprio ID de
 correlação. Confira nos históricos do WireMock se houve uma única consulta
 ao cliente e uma única autorização no banco para o par de requisições.
-Ao fim dos demais casos, cada script espera um total de quatro consultas ao
-cliente e quatro chamadas ao banco. A execução do PostgreSQL também exige
-duas notificações.
+O script do PostgreSQL também cria um pagamento recusado antes da repetição.
+Somando todos os casos, a execução do PostgreSQL exige cinco consultas ao
+cliente, cinco chamadas ao banco e duas notificações. A verificação de
+repetição no Redis exige quatro consultas e quatro chamadas ao banco.
 
 | Verificação independente | Evidência após a criação e a repetição |
 |---|---|
-| [PostgreSQL](../../scripts/postgresql.py) | Consulte todas as criações do cliente de teste como `payment_reader`. Ambas as leituras retornam exatamente uma linha com o ID original, o UUID do cliente, `1250`, `BRL` e `AUTHORIZED`. |
+| [PostgreSQL](../../scripts/postgresql.py) | Consulte todas as criações do cliente de teste como `payment_reader`. A primeira criação registra uma autorização. A segunda registra uma recusa. As duas linhas permanecem inalteradas após a repetição e o conflito. |
 | [Redis](../../scripts/redis_replay.py) | Leia a [chave exata da repetição](redis.md#lifecycle) no primário. A criação, a repetição e um conflito de chave preservam o UUID original do pagamento e o mesmo instante de expiração. Após forçar a expiração, a repetição ainda retorna esse pagamento sem recriar a chave. |
 
 Os scripts verificam os valores internamente. Para vê-los, use os exemplos
@@ -145,15 +146,20 @@ disponível por HTTP. Ao compartilhar resultados, registre o [SHA completo
 do commit após o merge](index.md#isolation) e a execução bem-sucedida da CI.
 
 <a id="decisions"></a>
-## Proposta de verificação de duas decisões no PostgreSQL
+## Verifique duas decisões para o mesmo cliente no PostgreSQL
 
-O script atual verifica uma recusa para outro cliente. Para conferir as
-duas decisões de um mesmo cliente, inicie um novo projeto com o
-[exemplo do PostgreSQL](postgresql.md#replay). Substitua o laço de repetição
-pela sequência abaixo. Use o [cliente de exemplo](index.md#payment) com os
-mapeamentos incluídos ou registre respostas equivalentes do serviço de
-clientes e do banco para um novo UUID. Mantenha BRL, gere chaves distintas
-A e B e altere o ID de correlação a cada POST.
+Execute a [verificação no PostgreSQL](../../scripts/postgresql.py) duas
+vezes, como na [CI](../../.github/workflows/playground.yml). Cada execução
+cria um projeto Compose separado e registra respostas do serviço de
+clientes e do banco para um novo UUID de cliente. Os cinco POSTs usam BRL,
+duas chaves de idempotência distintas A e B e um novo ID de correlação por
+requisição. Para inspecionar os resultados manualmente, use o
+[exemplo independente](postgresql.md#replay).
+
+```sh
+python3 -B scripts/postgresql.py
+python3 -B scripts/postgresql.py
+```
 
 | Ação | Resultado HTTP esperado | Linhas deste cliente | Consultas ao cliente / chamadas ao banco acumuladas |
 |---|---|---|---|
@@ -163,14 +169,23 @@ A e B e altere o ID de correlação a cada POST.
 | Repita 1250 com A | Corpo e `Location` originais do 201 | Mesmas duas linhas | 2 / 2 |
 | Envie 9999 com A | 409 `IDEMPOTENCY_CONFLICT` | Mesmas duas linhas | 2 / 2 |
 
-Após cada ação, leia os cinco campos da criação filtrando apenas pelo cliente.
-Use `ORDER BY amount, id` para comparar posições. Filtrar pelos IDs retornados
-ou limitar o número de linhas pode ocultar uma duplicata. Verifique os
-históricos completos do serviço de clientes e do banco e preserve uma linha
-de outro cliente.
+Antes do primeiro POST e após cada ação, `payment_reader` consulta
+`id`, `customer_id`, `amount`, `currency` e `status` filtrando apenas pelo cliente,
+com `ORDER BY amount, id`. Filtrar pelos IDs retornados ou limitar o número
+de linhas pode ocultar uma duplicata. O script compara os dois UUIDs de
+pagamento com as respostas 201 e preserva uma linha de outro cliente.
+
+Os históricos completos do WireMock devem mostrar um GET ao serviço de
+clientes e um POST ao banco por nova decisão. Cada par leva o ID de
+correlação da respectiva criação. As duas requisições ao banco devem
+conter o mesmo UUID de cliente e a mesma moeda, primeiro com 1250 centavos,
+depois com 9999. A repetição e o conflito preservam os eventos originais.
+Nessa sequência, só a autorização dispara uma notificação.
 
 Uma recusa é uma decisão registrada. Uma [falha de gravação](postgresql.md#failures)
 após a chamada ao banco retorna 503 `PAYMENT_STORAGE_UNAVAILABLE`. Um
-rollback confirmado não acrescenta linha. Se a confirmação do commit se
-perder, pode haver zero ou uma nova linha. Considere a verificação falha e
-inspecione a base isolada antes de remover o ambiente.
+rollback confirmado não acrescenta linha. O script força uma rejeição ao
+revogar a permissão de `INSERT`, restaura a permissão e repete a resposta 503
+sem nova cobrança ou inserção. Se a confirmação do commit se perder, pode
+haver zero ou uma nova linha. Considere a verificação falha e inspecione a
+base isolada antes de remover o ambiente.

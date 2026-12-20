@@ -3,7 +3,7 @@
 
 Run the [current checks](#baseline) to compare HTTP responses with independent
 observations in each store. The [Redis report cache](#reports) is optional.
-The [mixed payment history](#decisions) remains a proposed PostgreSQL check.
+The [PostgreSQL check](#decisions) follows two different decisions for one customer.
 
 <a id="baseline"></a>
 ## Run the current checks separately
@@ -31,12 +31,13 @@ the same `POST /payments` on the same instance with the original idempotency key
 and a new correlation ID. Expect two 201 responses with identical payment ID,
 body and `Location`. Each echoes its own correlation ID. Check the WireMock
 journals for one customer lookup and one bank authorization across the pair.
-After the remaining cases, each script expects four customer and four bank
-calls in total. The PostgreSQL run also expects two notifications.
+The PostgreSQL script also creates a declined payment before the replay.
+Across all cases, PostgreSQL expects five customer lookups, five bank calls
+and two notifications. Redis replay expects four lookups and four bank calls.
 
 | Independent check | Evidence after creation and replay |
 |---|---|
-| [PostgreSQL](../../scripts/postgresql.py) | Read all creations for the test customer as `payment_reader`. Both reads return exactly one row with the original ID, customer UUID, `1250`, `BRL` and `AUTHORIZED`. |
+| [PostgreSQL](../../scripts/postgresql.py) | Read every creation for the test customer as `payment_reader`. The first creation adds one authorized row. The second adds one declined row. Both survive replay and conflict unchanged. |
 | [Redis](../../scripts/redis_replay.py) | Read the [exact replay key](redis.md#lifecycle) on the primary. Creation, replay and a key conflict all leave the original payment UUID and the same absolute expiry. After forced expiry, replay still returns that payment without recreating the key. |
 
 The scripts check the values internally. To see them, use the standalone
@@ -136,15 +137,19 @@ available. When sharing results, record the [full merged revision](index.md#isol
 and its successful CI run.
 
 <a id="decisions"></a>
-## Proposed PostgreSQL check for two decisions
+## Verify two decisions for one customer in PostgreSQL
 
-The existing script checks a decline for a different customer. To check
-both decisions for one customer, start a fresh project with the
-[PostgreSQL example](postgresql.md#replay). Replace its replay loop with
-the sequence below. Use the [sample customer](index.md#payment) with the
-bundled mappings, or register equivalent customer and bank responses for a
-fresh UUID. Keep BRL, generate distinct keys A and B, and change the
-correlation ID on each POST.
+Run the [PostgreSQL check](../../scripts/postgresql.py) twice as in
+[CI](../../.github/workflows/playground.yml). Each run creates a separate
+Compose project and registers customer and bank responses for a new
+customer UUID. The five POSTs use BRL, two distinct idempotency keys A and B
+and a fresh correlation ID per request. To inspect the results manually,
+use the [standalone example](postgresql.md#replay).
+
+```sh
+python3 -B scripts/postgresql.py
+python3 -B scripts/postgresql.py
+```
 
 | Action | Expected HTTP result | Rows for this customer | Cumulative lookups / bank calls |
 |---|---|---|---|
@@ -154,12 +159,22 @@ correlation ID on each POST.
 | Repeat 1250 with A | Original 201 body and `Location` | Same two rows | 2 / 2 |
 | Submit 9999 with A | 409 `IDEMPOTENCY_CONFLICT` | Same two rows | 2 / 2 |
 
-After each action, read all five creation fields by customer alone. Use
-`ORDER BY amount, id` for positional comparisons. Filtering by returned
-IDs or applying a row limit could hide a duplicate. Verify the entire
-customer and bank journals and preserve an unrelated customer's row.
+Before the first POST and after each action, `payment_reader` reads
+`id`, `customer_id`, `amount`, `currency` and `status` by customer alone with
+`ORDER BY amount, id`. Filtering by returned IDs or applying a row limit
+could hide a duplicate. The check compares both payment UUIDs with the
+201 responses and preserves an unrelated customer's row.
+
+The complete WireMock journals must show one customer GET and one bank
+POST per new decision. Each pair carries its creation's correlation ID.
+The two bank requests must contain the same customer UUID and currency,
+first with 1250 centavos, then with 9999. Replay and conflict preserve
+the original events. Only the authorization triggers a notification in
+this sequence.
 
 A decline is a stored decision. A [storage failure](postgresql.md#failures)
 after the bank call returns 503 `PAYMENT_STORAGE_UNAVAILABLE`. A confirmed
-rollback adds no row. A lost commit acknowledgement may leave zero or one
-new row. Fail the check and inspect the isolated database before teardown.
+rollback adds no row. The script forces a rejection by revoking `INSERT`,
+then restores it and replays the 503 without another charge or insert.
+A lost commit acknowledgement may leave zero or one new row. Fail the
+check and inspect the isolated database before teardown.

@@ -1,25 +1,27 @@
 <a id="overview"></a>
 # Check payment creation in PostgreSQL
 
-Use the [PostgreSQL stack](../../compose.postgresql.yaml) to verify that a
-payment and its replay produce one stored row and one bank call. The default
+Use the [PostgreSQL stack](../../compose.postgresql.yaml) to verify that
+an authorization and a decline for one customer produce two stored rows and
+two bank calls, even after a replay and a key conflict. The default
 [HTTP stack](index.md#run) and smoke test still run without a database.
 
 For an automated check from the repository root, use Python 3.12 and Docker
 Compose v2. The [integration test](../../scripts/postgresql.py) creates a
-disposable project, checks successful and failed writes, and removes the
-project on exit.
+disposable project with a fresh customer, checks successful and failed
+writes, and removes the project on exit. Run twice to check isolation.
 
 ```sh
+python3 -B scripts/postgresql.py
 python3 -B scripts/postgresql.py
 ```
 
 <a id="replay"></a>
-## Inspect a replay
+## Inspect both decisions and replay the authorization
 
 Run this block from the repository root with curl. It uses the bundled sample
-customer in a new database, generates separate hexadecimal passwords and a
-fresh key, and assigns dynamic loopback ports. The exit trap removes only this
+customer in a new database, generates separate hexadecimal passwords and two
+fresh keys, and assigns dynamic loopback ports. The exit trap removes only this
 project's containers, network, volumes and local build, even if setup fails.
 
 ```sh
@@ -40,30 +42,53 @@ project's containers, network, volumes and local build, even if setup fails.
   trap 'stack down --volumes --rmi local' EXIT
   stack up --build --wait --wait-timeout 90
   base="http://$(stack port playground 8080)"
-  bank="http://$(stack port bank 8080)"
-  key=$(python3 -c 'import uuid; print(uuid.uuid4())')
-  for trace in first replay
-  do
-    curl -ifsS --max-time 5 "$base/payments" \
-      -H "Authorization: Bearer $PLAYGROUND_TOKEN" -H "X-Correlation-ID: $trace" \
-      -H "Idempotency-Key: $key" -H 'Content-Type: application/json' \
-      -d '{"customerId":"11111111-1111-4111-8111-111111111111","amount":1250,"currency":"BRL"}'
+  key_a=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  key_b=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  inspect() {
     stack exec -T postgres psql -X -v ON_ERROR_STOP=1 -U payment_reader -d payments <<'SQL'
 SELECT id, customer_id, amount, currency, status
 FROM playground.payment_creations
-WHERE customer_id = '11111111-1111-4111-8111-111111111111';
+WHERE customer_id = '11111111-1111-4111-8111-111111111111'
+ORDER BY amount, id;
 SQL
-  done
-  curl -fsS --max-time 5 "$bank/__admin/requests/count" \
-    -H 'Content-Type: application/json' -d '{"method":"POST","url":"/authorizations"}'
+    for service in customer bank
+    do
+      curl -fsS --max-time 5 "http://$(stack port "$service" 8080)/__admin/requests" |
+        python3 -c '
+import json, sys
+events = json.load(sys.stdin)["requests"]
+print(sys.argv[1], len(events))
+for event in reversed(events):
+    req = event["request"]
+    headers = {k.lower(): v for k, v in req["headers"].items()}
+    print(req["method"], req["url"], headers.get("x-correlation-id"), req.get("body", ""))' "$service"
+    done
+  }
+  submit() {
+    body=$(printf '{"customerId":"11111111-1111-4111-8111-111111111111","amount":%s,"currency":"BRL"}' "$3")
+    curl -isS --max-time 5 "$base/payments" \
+      -H "Authorization: Bearer $PLAYGROUND_TOKEN" -H "X-Correlation-ID: $1" \
+      -H "Idempotency-Key: $2" -H 'Content-Type: application/json' -d "$body"
+    inspect
+  }
+  inspect
+  submit invalid "$key_a" 0
+  submit authorize "$key_a" 1250
+  submit decline "$key_b" 9999
+  submit replay "$key_a" 1250
+  submit conflict "$key_a" 9999
 )
 ```
 
-Expect two 201 responses with the same payment ID, body and `Location`.
-Each response echoes its own correlation ID. Each query must show one row
-with that ID, the sample customer, `1250` centavos, `BRL` and `AUTHORIZED`.
-The bank journal must report `"count": 1`. Filter by customer alone so a
-second payment with a different ID would also appear.
+Compare each result with the [expected sequence](persistence.md#decisions).
+The initial 400 leaves the rows and both journals empty. Record the two
+distinct IDs from the 201 responses. The reader must show `1250` centavos
+with `AUTHORIZED`, then `9999` with `DECLINED`, both in BRL. Check all rows
+for the customer so a duplicate with a new ID remains visible.
+
+The replay returns the first 201 body and `Location`. The conflict returns
+409. Every response echoes its own correlation ID. The two rows and the
+two calls in each journal must stay unchanged through both requests.
 
 <a id="configuration"></a>
 ## Configure the writer
