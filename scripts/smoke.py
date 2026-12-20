@@ -474,6 +474,38 @@ def check_semantics(local, base, headers, send, selected, listing):
         raise ValueError("Stale PATCH replaced current data")
 
 
+def check_exhaustion(headers, send, history, expected):
+    """Start with empty journals and store, before the successful payment cases."""
+    body = {"customerId": UNAVAILABLE, "amount": 1250, "currency": "BRL"}
+    key = str(uuid.uuid4())
+    customer_ids = []
+
+    def observe():
+        if send("List payments after lookup failure", "/payments", 200,
+                {**headers, "X-Correlation-ID": str(uuid.uuid4())}) != []:
+            raise ValueError("Customer failure stored a payment")
+        ids = history("customer")
+        if ids[:len(customer_ids)] != customer_ids:
+            raise ValueError("Customer failure history was replaced")
+        history("bank")
+        history("notification")
+        return ids
+
+    for operation in ("Exhaust customer retries", "Repeat after customer failure"):
+        trace = str(uuid.uuid4())
+        keyed = {**headers, "Idempotency-Key": key, "X-Correlation-ID": trace}
+        if send(operation, "/payments", 503, keyed, body) != {"code": "CUSTOMER_UNAVAILABLE"}:
+            raise ValueError("Expected CUSTOMER_UNAVAILABLE")
+        lookup = Call("GET", "/customers/" + UNAVAILABLE, 503, trace)
+        expected["customer"].extend((lookup, lookup))
+        # Verify the first pair before the next submission can add any calls.
+        customer_ids = observe()
+
+    # The journals retain even unmatched calls throughout the quiet period.
+    time.sleep(2)
+    observe()
+
+
 def verify(urls, token):
     local = smoke_opener()
 
@@ -504,6 +536,7 @@ def verify(urls, token):
         history(service)
 
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+    check_exhaustion(headers, send, history, expected)
     for customer, amount, decision, lookups in [
         (RECOVERING, 1250, "AUTHORIZED", [503, 200]),
         (CUSTOMER, 1250, "AUTHORIZED", [200]),

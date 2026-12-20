@@ -204,6 +204,87 @@ def journal(*events):
     return {"requests": list(events), "meta": {"total": len(events)}}
 
 
+class SmokeExhaustionTest(unittest.TestCase):
+    def exercise(self, *, change=None, late=None, code="CUSTOMER_UNAVAILABLE"):
+        expected = {"customer": [], "bank": [], "notification": []}
+        calls = {service: [] for service in expected}
+        stored = []
+        self.submissions = []
+        snapshots = []
+        path = "/customers/22222222-2222-4222-8222-222222222222"
+
+        def send(operation, route, status, headers, body=None):
+            self.assertEqual(route, "/payments")
+            if body is None:
+                self.assertNotIn("Idempotency-Key", headers)
+                self.assertEqual(status, 200)
+                return stored
+            self.assertEqual(status, 503)
+            self.submissions.append((headers["Idempotency-Key"], headers["X-Correlation-ID"], dict(body)))
+            for _ in range(2):
+                attempt = event(str(len(calls["customer"])), "GET", path, 503)
+                attempt["request"]["headers"]["X-Correlation-ID"] = headers["X-Correlation-ID"]
+                calls["customer"].append(attempt)
+            if change:
+                change(calls["customer"])
+            return {"code": code}
+
+        def history(service):
+            if service == "customer":
+                snapshots.append((len(self.submissions), len(calls[service])))
+            return smoke.check_history(service, journal(*reversed(calls[service])), expected[service])
+
+        def wait(seconds):
+            self.assertEqual(seconds, 2)
+            self.assertEqual(len(self.submissions), 2)
+            if late:
+                late(calls, stored)
+
+        with patch("smoke.time.sleep", side_effect=wait) as sleep:
+            smoke.check_exhaustion({"Authorization": "Bearer test"}, send, history, expected)
+        sleep.assert_called_once()
+        self.assertEqual(snapshots, [(1, 2), (2, 4), (2, 4)])
+
+    def test_two_failures_release_one_key(self):
+        self.exercise()
+        first, second = self.submissions
+        self.assertTrue(first[0])
+        self.assertEqual(first[0], second[0])
+        self.assertNotEqual(first[1], second[1])
+        self.assertEqual(first[2], second[2])
+        self.assertEqual(first[2], {"customerId": smoke.UNAVAILABLE, "amount": 1250, "currency": "BRL"})
+
+    def test_first_failure_must_have_a_retry_and_the_right_code(self):
+        with self.assertRaisesRegex(ValueError, "received 1 calls, expected 2"):
+            self.exercise(change=lambda calls: calls.pop())
+        self.assertEqual(len(self.submissions), 1)
+        with self.assertRaisesRegex(ValueError, "Expected CUSTOMER_UNAVAILABLE"):
+            self.exercise(code="PAYMENT_STORAGE_UNAVAILABLE")
+        self.assertEqual(len(self.submissions), 1)
+
+    def test_four_events_must_be_grouped_and_retain_the_first_pair(self):
+        def mix(calls):
+            calls[1], calls[2] = calls[2], calls[1]
+
+        for mutation, message in [
+            (mix, "unexpected correlation"),
+            (lambda calls: calls[0].update(id="replacement"), "history was replaced"),
+            (lambda calls: calls.pop(), "received 3 calls, expected 4"),
+            (lambda calls: calls[2].update(wasMatched=False), "unmatched request"),
+            (lambda calls: calls[3]["request"].update(url="/unexpected"), "unexpected method or path"),
+            (lambda calls: calls[3]["request"]["headers"].update({"Idempotency-Key": "hidden"}), "private header"),
+        ]:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.exercise(change=lambda calls: mutation(calls) if len(calls) == 4 else None)
+
+    def test_observe_late_side_effects_before_success_cases(self):
+        for service in ("customer", "bank", "notification"):
+            with self.subTest(service=service), self.assertRaisesRegex(ValueError, service + " received"):
+                self.exercise(late=lambda calls, stored: calls[service].append(event("extra", "GET", "/", 404)))
+        with self.assertRaisesRegex(ValueError, "stored a payment"):
+            self.exercise(late=lambda calls, stored: stored.append({"id": "unexpected"}))
+
+
 class SmokeHistoryTest(unittest.TestCase):
     def setUp(self):
         path = "/customers/" + smoke.RECOVERING

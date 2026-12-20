@@ -219,6 +219,32 @@ Use customer `22222222-2222-4222-8222-222222222222` to exhaust both attempts.
 | 503 | `PAYMENT_STORAGE_UNAVAILABLE` | Unconfirmed [PostgreSQL](postgresql.md#failures) or [Redis](redis.md#failures) write after the bank call |
 | 504 | `CUSTOMER_TIMEOUT`, `BANK_TIMEOUT` | Dependency deadline exceeded |
 
+<a id="exhaustion"></a>
+## Repeat a payment after both customer lookups fail
+
+Run `python3 -B scripts/smoke.py` from the repository root. Before the
+[successful recovery](#recovery), the [smoke test](../../scripts/smoke.py)
+submits the same payment twice for the [unavailable customer](../../wiremock/unavailable.json)
+`22222222-2222-4222-8222-222222222222`. Both submissions use 1250 centavos
+in BRL and the same fresh idempotency key. Each has its own correlation ID.
+
+| Submission | Payment response | Customer GETs with this correlation ID | Total customer GETs so far |
+|---|---|---|---:|
+| First | 503 `CUSTOMER_UNAVAILABLE` | 503, 503 | 2 |
+| Same key and input | 503 `CUSTOMER_UNAVAILABLE` | 503, 503 | 4 |
+
+The first failure releases the key. Two new lookups distinguish a fresh
+attempt from a cached error. The test checks the complete journal before
+repeating the payment and verifies that the first pair of event IDs stays
+in place. Each call must match the exact customer path with the expected
+correlation ID and carry neither `Authorization` nor `Idempotency-Key`.
+
+After each failure and again two seconds after the second, the payment
+list and the bank and notification journals must be empty. The test also
+rejects any extra or unmatched customer call. Each run removes its own
+Compose project. Run it again for fresh journals and keys. Record the
+[tested merged commit](#isolation) when sharing results.
+
 <a id="recovery"></a>
 ## Reproduce customer recovery
 

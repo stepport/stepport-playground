@@ -228,6 +228,34 @@ para esgotar as duas tentativas.
 | 503 | `PAYMENT_STORAGE_UNAVAILABLE` | Gravação no [PostgreSQL](postgresql.md#failures) ou no [Redis](redis.md#failures) sem confirmação após a chamada ao banco |
 | 504 | `CUSTOMER_TIMEOUT`, `BANK_TIMEOUT` | Prazo da dependência esgotado |
 
+<a id="exhaustion"></a>
+## Repita um pagamento após duas falhas na consulta do cliente
+
+Execute `python3 -B scripts/smoke.py` na raiz do repositório. Antes da
+[recuperação bem-sucedida](#recovery), o [teste de fumaça](../../scripts/smoke.py)
+envia duas vezes o mesmo pagamento para o [cliente indisponível](../../wiremock/unavailable.json)
+`22222222-2222-4222-8222-222222222222`. Os dois envios usam 1250 centavos
+em BRL e a mesma chave de idempotência recém-gerada. Cada envio tem seu
+próprio ID de correlação.
+
+| Envio | Resposta do pagamento | Consultas GET do cliente com esse ID de correlação | Total de consultas GET até aqui |
+|---|---|---|---:|
+| Primeiro | 503 `CUSTOMER_UNAVAILABLE` | 503, 503 | 2 |
+| Mesma chave e mesmos dados | 503 `CUSTOMER_UNAVAILABLE` | 503, 503 | 4 |
+
+A primeira falha libera a chave. Duas novas consultas distinguem uma nova
+tentativa de um erro em cache. O teste confere o histórico completo antes
+de repetir o pagamento e verifica se o primeiro par de IDs de evento permanece
+na mesma posição. Cada chamada deve corresponder ao caminho exato do cliente
+com o ID de correlação esperado, sem `Authorization` nem `Idempotency-Key`.
+
+Após cada falha e novamente dois segundos após a segunda, a lista de
+pagamentos e os históricos de banco e notificações devem estar vazios.
+O teste também rejeita consultas extras ou sem correspondência. Cada
+execução remove seu próprio projeto Compose. Repita o teste para obter
+históricos vazios e novas chaves. Ao compartilhar os resultados, registre
+o [commit testado após o merge](#isolation).
+
 <a id="recovery"></a>
 ## Reproduza a recuperação do serviço de clientes
 
