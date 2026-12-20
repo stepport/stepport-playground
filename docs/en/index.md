@@ -113,8 +113,9 @@ XML directives including DTDs are rejected.
 <a id="receipt"></a>
 ## Measure receipt delivery
 
-`GET /test/receipt/{profile}` serves a synthetic receipt with status 200 and
-`Content-Type: text/plain; charset=utf-8`. Use the bearer token and
+The following `GET /test/receipt/{profile}` profiles serve a synthetic receipt
+with status 200 and `Content-Type: text/plain; charset=utf-8`.
+Use the bearer token and
 `X-Correlation-ID` from [creation](#payment). The response echoes the
 correlation ID. You can try this route without creating a payment.
 
@@ -143,6 +144,47 @@ The [Compose smoke test](../../scripts/smoke.py) checks each body and
 declared length, observes at least 200 ms of each pause on loopback and
 checks all three mock journals before creating payments. It removes its
 own stack on exit. [Pin the full tested commit](#isolation) when sharing results.
+
+<a id="interruptions"></a>
+## Reproduce interrupted responses
+
+Use the authenticated [receipt route](#receipt) directly over HTTP/1.1.
+These five profiles require GET. HEAD returns 405. GET with another HTTP
+version returns 505 if it reaches the handler. Bypass buffering proxies
+when testing individual reads.
+
+| Profile | What the client observes |
+|---|---|
+| `disconnect` | The server closes the connection before sending a status or headers. |
+| `truncated` | Status 200 declares four bytes. Only `PA` arrives before the connection closes. Reading the full body fails. |
+| `stall-headers` | Wait two seconds before status 200 and the complete body. |
+| `stall-body` | Receive status 200 and headers, then wait two seconds for the first body byte. |
+| `stall-prefix` | Receive status 200, headers and `PA`, then wait two seconds for `ID`. |
+
+The stalled profiles declare four bytes and finish with `PAID` if the
+caller stays connected. A disconnect cancels the wait. The two-second
+pause also lets a pending receipt finish during the server's five-second
+graceful shutdown. Each call is independent.
+
+The first command should print `PA` and then time out. Run the second
+command after that error to verify that the next receipt completes.
+The [Compose smoke test](../../scripts/smoke.py) checks all five failure
+points and the next successful request on a fresh stack.
+
+```sh
+curl --http1.1 --no-buffer -i --max-time 1 "$base/test/receipt/stall-prefix" -H "$auth" -H "$trace"
+curl --http1.1 -fsS "$base/test/receipt/fixed" -H "$auth" -H "$trace"
+```
+
+The [bank cancellation test](../../internal/payments/cancellation_test.go)
+uses real loopback connections and cancels a payment after the bank reads
+the authorisation request. It checks that the bank sees cancellation.
+The caller receives no payment response. On that same instance a replay
+with the original key and inputs returns 502 with `INVALID_BANK_RESPONSE`.
+The bank may already have charged the customer. The Playground retains this
+result without retrying, storing a payment or notifying the customer.
+An expired bank deadline instead returns 504 with `BANK_TIMEOUT`.
+[Restarting the instance](#isolation) clears the in-memory keys.
 
 <a id="contract"></a>
 ## HTTP contract

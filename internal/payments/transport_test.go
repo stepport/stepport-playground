@@ -121,7 +121,7 @@ func TestReceiptProfiles(t *testing.T) {
 	}
 }
 
-func fetchReceipt(t *testing.T, server *httptest.Server, profile string) *http.Response {
+func receiptRequest(t *testing.T, server *httptest.Server, profile string) *http.Request {
 	t.Helper()
 	req, err := http.NewRequest("GET", server.URL+"/test/receipt/"+profile, nil)
 	if err != nil {
@@ -129,6 +129,12 @@ func fetchReceipt(t *testing.T, server *httptest.Server, profile string) *http.R
 	}
 	req.Header.Set("Authorization", "Bearer test-token")
 	req.Header.Set("X-Correlation-ID", traceID)
+	return req
+}
+
+func fetchReceipt(t *testing.T, server *httptest.Server, profile string) *http.Response {
+	t.Helper()
+	req := receiptRequest(t, server, profile)
 	client := server.Client()
 	client.Timeout = 3 * time.Second
 	resp, err := client.Do(req)
@@ -160,16 +166,24 @@ func TestReceiptDisconnect(t *testing.T) {
 
 func TestReceiptTimingAndCancellation(t *testing.T) {
 	api := transportAPI(t)
-	for _, tc := range []struct{ profile, prefix string }{
-		{"slow-headers", ""}, {"slow-body", ""}, {"streamed", "PA"},
+	const short = 400 * time.Millisecond
+	const long = 2 * time.Second
+	for _, tc := range []struct {
+		profile, prefix string
+		delay           time.Duration
+		flush           bool
+	}{
+		{"slow-headers", "", short, false}, {"slow-body", "", short, true}, {"streamed", "PA", short, true},
+		{"stall-headers", "", long, false}, {"stall-body", "", long, true}, {"stall-prefix", "PA", long, true},
 	} {
 		t.Run(tc.profile, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				path := "/test/receipt/" + tc.profile
 				start := time.Now()
-				api.ServeHTTP(httptest.NewRecorder(), request("GET", path, ""))
-				if elapsed := time.Since(start); elapsed != 400*time.Millisecond {
-					t.Fatalf("expected a single 400 ms pause, got %v", elapsed)
+				complete := httptest.NewRecorder()
+				api.ServeHTTP(complete, request("GET", path, ""))
+				if elapsed := time.Since(start); elapsed != tc.delay || complete.Body.String() != "PAID" {
+					t.Fatalf("expected a complete receipt in %v, got %v", tc.delay, elapsed)
 				}
 
 				ctx, cancel := context.WithCancel(t.Context())
@@ -182,14 +196,14 @@ func TestReceiptTimingAndCancellation(t *testing.T) {
 					defer close(done)
 					api.ServeHTTP(w, r)
 				}()
-				time.Sleep(399 * time.Millisecond)
+				time.Sleep(tc.delay - time.Millisecond)
 				synctest.Wait()
-				if w.Flushed != (tc.profile != "slow-headers") || w.Body.String() != tc.prefix {
+				if w.Flushed != tc.flush || w.Body.String() != tc.prefix {
 					t.Error("unexpected flush or prefix before the pause ended")
 				}
 				cancel()
 				<-done
-				if time.Since(start) != 399*time.Millisecond || w.Body.String() != tc.prefix {
+				if time.Since(start) != tc.delay-time.Millisecond || w.Body.String() != tc.prefix {
 					t.Error("cancellation did not stop the pending receipt")
 				}
 			})
