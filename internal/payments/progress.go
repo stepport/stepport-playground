@@ -90,9 +90,7 @@ func validScope(r *http.Request) bool {
 	// A release is an empty signal. Reject accidental data before claiming
 	// the one-shot scope, including a body without a declared length.
 	if r.Method == http.MethodPut {
-		var b [1]byte
-		_, err := io.ReadFull(r.Body, b[:])
-		return err == io.EOF
+		return emptySignal(r)
 	}
 	return true
 }

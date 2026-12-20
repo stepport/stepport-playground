@@ -3,6 +3,7 @@ package payments
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -40,9 +41,11 @@ type Handler struct {
 	writeReplay          func(ctx context.Context, key, paymentID string) error
 	notifications        notifier
 	streams              streamRegistry
+	reports              reportRegistry
+	cursorKey            [32]byte
 }
 
-// New creates an isolated payment store. Call Close to stop streams and notifications.
+// New creates an isolated payment store. Call Close to stop reports, streams and notifications.
 func New(cfg Config) (*Handler, error) {
 	if cfg.Token == "" || strings.ContainsAny(cfg.Token, " \t\r\n") {
 		return nil, errors.New("PLAYGROUND_TOKEN must be a nonempty token without whitespace")
@@ -104,7 +107,10 @@ func New(cfg Config) (*Handler, error) {
 	mux.HandleFunc("DELETE /payments/{id}", s.protect(s.remove))
 	mux.HandleFunc("POST /payments/{id}/refund", s.protect(s.refund))
 	mux.HandleFunc("POST /payments/{id}/attachments", s.protect(s.attachments))
+	mux.HandleFunc("OPTIONS /payments/{id}", metadata)
+	s.registerReports(mux)
 	s.registerStreams(mux)
+	rand.Read(s.cursorKey[:])
 	registerTestRoutes(mux, s)
 	return s, nil
 }
@@ -131,19 +137,10 @@ func (s *Handler) protect(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *Handler) get(w http.ResponseWriter, r *http.Request) {
-	p, ok := s.payments.lookup(r.PathValue("id"))
-	if !ok {
-		fail(w, http.StatusNotFound, "PAYMENT_NOT_FOUND")
-		return
-	}
-	respond(w, http.StatusOK, p)
-}
-
 var customerID = regexp.MustCompile(`^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$`)
 
 func decodeRequest(w http.ResponseWriter, r *http.Request, target any) bool {
-	if contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || contentType != "application/json" {
+	if contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || len(r.Header.Values("Content-Type")) != 1 || contentType != "application/json" {
 		fail(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE")
 		return false
 	}

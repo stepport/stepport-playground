@@ -1,0 +1,71 @@
+[
+  {
+    "operationId": "getPayment",
+    "status": 200,
+    "mediaType": "application/json",
+    "valid": true,
+    "body": {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "customerId": "11111111-1111-4111-8111-111111111111",
+      "amount": 1250,
+      "currency": "BRL",
+      "status": "AUTHORIZED"
+    }
+  },
+  {
+    "operationId": "getPayment",
+    "status": 200,
+    "mediaType": "application/json",
+    "valid": false,
+    "body": {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "customerId": "11111111-1111-4111-8111-111111111111",
+      "amount": 1250,
+      "currency": "BRL"
+    }
+  },
+  {
+    "operationId": "getPayment",
+    "status": 200,
+    "mediaType": "application/json",
+    "valid": false,
+    "body": {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "customerId": "11111111-1111-4111-8111-111111111111",
+      "amount": "1250",
+      "currency": "BRL",
+      "status": "AUTHORIZED"
+    }
+  },
+  {
+    "operationId": "getPayment",
+    "status": 200,
+    "mediaType": "application/json",
+    "valid": false,
+    "body": {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "customerId": "11111111-1111-4111-8111-111111111111",
+      "amount": 1250,
+      "currency": "BRL",
+      "status": "PENDING"
+    }
+  },
+  {
+    "operationId": "getPayment",
+    "status": 404,
+    "mediaType": "application/json",
+    "valid": true,
+    "body": {
+      "code": "PAYMENT_NOT_FOUND"
+    }
+  },
+  {
+    "operationId": "getPayment",
+    "status": 404,
+    "mediaType": "application/json",
+    "valid": false,
+    "body": {
+      "code": "UNAUTHORIZED"
+    }
+  }
+]

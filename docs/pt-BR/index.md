@@ -8,6 +8,7 @@ ou [verificar o ID de um pagamento e a expiração da chave no Redis](redis.md#o
 O serviço não depende do StepPort.
 
 Experimente [eventos em tempo real, exportações, recibos binários e anexos](streams.md#overview).
+Confira [validadores, negociação, paginação e relatórios](semantics.md#overview).
 Veja como [verificar imagens versionadas e restaurar uma versão anterior](release.md).
 
 <a id="run"></a>
@@ -31,7 +32,7 @@ Os exemplos usam os valores padrão.
 ## Crie e consulte um pagamento
 
 Envie um inteiro positivo de 64 bits em centavos. A única moeda aceita é
-`BRL`. Todas as rotas de pagamento exigem um token Bearer e um ID de correlação.
+`BRL`. Leituras e escritas de pagamentos exigem um token Bearer e um ID de correlação.
 Use o cliente de exemplo abaixo com os [mapeamentos incluídos](../../wiremock).
 
 ```sh

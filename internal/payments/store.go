@@ -101,15 +101,27 @@ func (s *store) list(customer string, statuses []string) []payment {
 	return result
 }
 
-func (s *store) describe(id, text string) (payment, bool) {
+// Compare and commit in one critical section, including unconditional writes.
+func (s *store) describe(id, text string, tags []string) (payment, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.entries[id]
-	if ok {
-		p.Description = text
-		s.entries[id] = p
+	if !ok {
+		return payment{}, "PAYMENT_NOT_FOUND"
 	}
-	return p, ok
+	if len(tags) > 0 {
+		_, tag := representation(p, fullType)
+		match, ok := condition(tags, tag, true)
+		if !ok {
+			return payment{}, "INVALID_REQUEST"
+		}
+		if !match {
+			return payment{}, "PRECONDITION_FAILED"
+		}
+	}
+	p.Description = text
+	s.entries[id] = p
+	return p, ""
 }
 
 func (s *store) refund(id string) (payment, string) {
