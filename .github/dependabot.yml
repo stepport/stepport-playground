@@ -9,7 +9,7 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: docker
-    directories: ["/", "/postgres", "/redis"]
+    directories: ["/", "/postgres", "/redis", "/rabbitmq"]
     schedule:
       interval: weekly
   - package-ecosystem: docker-compose

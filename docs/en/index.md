@@ -13,8 +13,9 @@ You can also [record each creation in PostgreSQL](postgresql.md#overview),
 Run the [standalone checks](persistence.md#baseline) separately.
 The service has no dependency on StepPort.
 
-Review the proposed RabbitMQ profile for
-[authorization events](rabbitmq.md#authorization) and [refund commands](rabbitmq.md#refund).
+Run the [isolated RabbitMQ profile](rabbitmq-run.md#overview) for
+[authorization events](rabbitmq.md#authorization) and review the proposed
+[refund commands](rabbitmq.md#refund).
 The [current HTTP checks](rabbitmq.md#baseline) run without a broker.
 
 Try [live progress, exports, binary receipts and uploads](streams.md#overview).

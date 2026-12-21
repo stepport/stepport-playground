@@ -32,6 +32,7 @@ func configureTest(t *testing.T) {
 	t.Setenv("NOTIFICATION_URL", "")
 	t.Setenv("PLAYGROUND_TOKEN", "test")
 	t.Setenv("PLAYGROUND_POSTGRES_URL", "")
+	t.Setenv("PLAYGROUND_RABBITMQ_URL", "")
 	t.Setenv("PLAYGROUND_REDIS_ADDR", "")
 	t.Setenv("PLAYGROUND_REDIS_RUN_ID", "")
 	t.Setenv("PLAYGROUND_REDIS_WRITER_PASSWORD", "")
@@ -86,6 +87,43 @@ func TestPostgresConfiguration(t *testing.T) {
 		t.Fatal("expected configuration without opening a database connection")
 	}
 	api.Close()
+}
+
+func TestRabbitMQConfiguration(t *testing.T) {
+	configureTest(t)
+	const name = "PLAYGROUND_RABBITMQ_URL"
+	password := strings.Repeat("ab", 32)
+	vhost := "run-" + strings.Repeat("a", 32)
+	valid := "amqp://app:" + password + "@rabbitmq:5672/" + vhost
+	t.Setenv(name, valid)
+	api, err := newHandler()
+	if err != nil {
+		t.Fatal("expected configuration without opening a broker connection")
+	}
+	api.Close()
+	for _, raw := range []string{
+		"amqp://guest:guest@localhost:5672/",
+		strings.Replace(valid, "app:", "observer:", 1),
+		strings.Replace(valid, password, "invalid-secret", 1),
+		strings.Replace(valid, "amqp:", "http:", 1),
+		strings.Replace(valid, "rabbitmq:", ":", 1),
+		strings.Replace(valid, "5672", "0", 1),
+		strings.Replace(valid, "5672", "65536", 1),
+		strings.Replace(valid, vhost, "%2F", 1),
+		valid + "?heartbeat=5", valid + "#fragment", valid + "%ZZ",
+	} {
+		t.Setenv(name, raw)
+		if _, err := newHandler(); err == nil || !strings.Contains(err.Error(), name) ||
+			strings.Contains(err.Error(), "invalid-secret") || strings.Contains(err.Error(), password) {
+			t.Fatal("expected a redacted RabbitMQ configuration error")
+		}
+	}
+	t.Setenv(name, valid)
+	t.Setenv("PLAYGROUND_POSTGRES_URL", "postgres://writer:invalid-secret@db/payments")
+	if _, err := newHandler(); err == nil || strings.Contains(err.Error(), password) ||
+		strings.Contains(err.Error(), "invalid-secret") {
+		t.Fatal("expected mutually exclusive messaging and storage profiles")
+	}
 }
 
 func TestRedisConfiguration(t *testing.T) {

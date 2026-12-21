@@ -29,12 +29,15 @@ type store struct {
 }
 
 func newPayment(input request, decision string) payment {
+	return payment{ID: newUUID(), request: input, Status: decision}
+}
+
+func newUUID() string {
 	var id [16]byte
 	rand.Read(id[:])
 	id[6] = id[6]&0x0f | 0x40
 	id[8] = id[8]&0x3f | 0x80
-	key := fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
-	return payment{ID: key, request: input, Status: decision}
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
 }
 
 func (s *store) record(p payment) {

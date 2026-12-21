@@ -1,10 +1,13 @@
 <a id="overview"></a>
-# Review the RabbitMQ payment contract
+# Test payment events with RabbitMQ
 
-Can a replay produce a second event? Can two deliveries refund a payment
-twice? The [HTTP checks](#baseline) run today. The AMQP 0-9-1 profile and
-[versioned examples](../../contracts/rabbitmq-examples.json) below are a
-proposal. The service does not yet publish or consume these messages.
+The [isolated AMQP 0-9-1 profile](rabbitmq-run.md#overview) publishes
+an event when the service records a new authorization. Replaying its
+idempotency key preserves the HTTP result without publishing again.
+The [versioned examples](../../contracts/rabbitmq-examples.json) still mark
+the full contract as proposed. Authorization is available now. The
+[refund command](#refund) and [failure cases](#failure) describe a future
+consumer. HTTP refunds work independently.
 
 <a id="baseline"></a>
 ## Verify HTTP behavior and review the examples offline
@@ -13,7 +16,7 @@ From the repository root, use Go 1.26, Python 3.12 and Docker Compose v2
 with `--wait`. The smoke test builds locally and removes its own project.
 
 ```sh
-go test -count=1 -run '^Test(Idempotency|ConcurrentIdempotency|IdempotencyFailureBoundary|PaymentLifecycle)$' ./internal/payments
+go test -count=1 ./internal/payments
 python3 -B scripts/smoke.py
 python3 -B -m unittest discover -s scripts -p 'test_rabbitmq_examples.py'
 ```
@@ -26,7 +29,7 @@ journals on replay. For an authorized payment, the first
 409 `ALREADY_REFUNDED`. Try the [HTTP lifecycle](index.md#lifecycle) by hand.
 
 The [offline tests](../../scripts/test_rabbitmq_examples.py) check a normalized
-JSON view of the proposed messages. `creation` shows only the relevant HTTP
+JSON view of the messages. `creation` shows only the relevant HTTP
 fields in `requestHeaders`, `requestBody` and `responseBody`. Do not send it
 as a POST body. Use the [complete payment request](index.md#payment).
 For AMQP, map `properties` to the client's native properties and `headers`
@@ -37,21 +40,33 @@ history. Replace the sample IDs with this run's IDs.
 <a id="profile"></a>
 ## Prepare an isolated run
 
-Keep the default, notification and storage profiles broker-free. For the
-proposed profile, provision a disposable virtual host per run with direct
-exchanges and these bindings. Use an ordinary AMQP client for the checks.
+Keep the default, notification and storage profiles broker-free. Run
+the [independent checks](../../scripts/rabbitmq.py) with Docker from the
+repository root. The script creates separate virtual hosts with direct
+exchanges and verifies routing with an ordinary AMQP client.
+
+```sh
+python3 -B scripts/rabbitmq.py
+```
+
+The overlay sets `PLAYGROUND_RABBITMQ_URL` with the `amqp` scheme, host,
+port, user `app`, a 64-character lowercase hex password and vhost
+`run-<32 lowercase hex characters>`. Leave it unset to disable publishing.
+The service rejects malformed settings and combinations with Redis or
+PostgreSQL at startup. Keep this cleartext transport on the isolated
+local network and keep the URL out of logs.
 
 | Exchange | Routing key | Destination |
 |---|---|---|
-| `payment.events` | `payment.authorized.v1` | Independent reference subscriber and a separate observer queue |
+| `payment.events` | `payment.authorized.v1` | Independent subscriber on `payment.reference` and a separate observer queue |
 | `payment.commands` | `payment.refund.v1` | Service queue `payment.refunds` |
 | `payment.dead` | `payment.refund.rejected.v1` | Dead-letter queue `payment.refunds.dead` |
 
 The provisioner owns the topology, including dead-letter routing from
 `payment.refunds` to `payment.dead` with the rejection key. Give each role
 distinct, temporary credentials scoped to this run. The service publishes
-events and consumes refund commands. The test publisher can send commands
-only. Observers read their own server-named exclusive queues. Never bind
+events. The refund queue is reserved for the consumer. The test publisher
+can send commands only. Observers read their own server-named exclusive queues. Never bind
 an observer to the command exchange or compete for application deliveries.
 
 Check the bindings and wait for consumer registration before sending any
@@ -91,16 +106,35 @@ Each HTTP response echoes its own `X-Correlation-ID`. The event's
 Count before checking fields so a duplicate with a changed trace or message
 ID still fails the test.
 
-Once the service calls the bank it retains the outcome for that key,
-including errors. Only a newly recorded authorization triggers one bounded
-publish attempt. Keep the recorded 201 even if publication fails. Record
-the outcome separately in a scoped test log. Set `mandatory` and check for
-a return even when the broker confirms the publish. To test an unroutable
-event, remove all matching bindings in a fresh fixture. Expect a return
-and zero routed copies. For a lost confirmation the outcome is unknown
-and a copy may already exist. Replay
-the key and expect one lookup, one bank call and one publish attempt in
-total. Restarting loses in-memory state.
+<a id="outcomes"></a>
+## Interpret a publish outcome
+
+Once the service calls the bank it retains the result for that key,
+including errors. After recording an authorization it attempts one
+synchronous, mandatory publish before replying. The
+[publisher](../../internal/payments/rabbitmq.go) owns one connection
+and channel per attempt. A single 500 ms budget covers setup, publication,
+confirmation and shutdown, even if the HTTP caller disconnects. There is
+no retry or background publisher. A failed attempt still leaves the
+recorded payment and its 201 response intact.
+
+Match the response ID to the service log entry
+`rabbitmq authorization payment_id=<id> outcome=<outcome>`.
+The log omits the trace, credentials, idempotency key and body.
+
+| Outcome | Evidence |
+|---|---|
+| `confirmed` | The broker acknowledged the publish without a return. Check the subscriber separately. |
+| `unroutable` | The broker returned the message, even if it also acknowledged it. |
+| `rejected` | The broker sent a negative acknowledgement. |
+| `unknown` | A write or confirmation was uncertain. A copy might already exist. |
+| `failed` | Preparation or setup failed before sending, including a trace over 255 bytes. |
+
+The smoke test starts a fresh fixture without any matching binding. It
+expects a [mandatory return](https://www.rabbitmq.com/docs/confirms)
+and zero routed copies. An observer bound to that route would invalidate
+the check. Replay the key and expect one lookup, one bank call and one
+publish attempt in total. Restarting loses in-memory state.
 
 <a id="refund"></a>
 ## Verify a refund command

@@ -1,0 +1,32 @@
+{
+  "vhosts": [{"name":"run-@RUN@"}],
+  "users": [
+    {"name":"provisioner","password":"@PROVISIONER@","tags":[]},
+    {"name":"app","password":"@APP@","tags":[]},
+    {"name":"observer","password":"@OBSERVER@","tags":[]},
+    {"name":"reference","password":"@REFERENCE@","tags":[]},
+    {"name":"command","password":"@COMMAND@","tags":[]}
+  ],
+  "permissions": [
+    {"vhost":"run-@RUN@","user":"provisioner","configure":"^payment\\.","write":"^payment\\.","read":"^payment\\."},
+    {"vhost":"run-@RUN@","user":"app","configure":"^$","write":"^payment\\.events$","read":"^payment\\.refunds$"},
+    {"vhost":"run-@RUN@","user":"observer","configure":"^amq\\.gen-","write":"^amq\\.gen-","read":"^(amq\\.gen-.*|payment\\.events)$"},
+    {"vhost":"run-@RUN@","user":"reference","configure":"^$","write":"^$","read":"^payment\\.reference$"},
+    {"vhost":"run-@RUN@","user":"command","configure":"^$","write":"^payment\\.commands$","read":"^$"}
+  ],
+  "exchanges": [
+    {"vhost":"run-@RUN@","name":"payment.events","type":"direct","durable":true,"auto_delete":false,"internal":false,"arguments":{}},
+    {"vhost":"run-@RUN@","name":"payment.commands","type":"direct","durable":true,"auto_delete":false,"internal":false,"arguments":{}},
+    {"vhost":"run-@RUN@","name":"payment.dead","type":"direct","durable":true,"auto_delete":false,"internal":false,"arguments":{}}
+  ],
+  "queues": [
+    {"vhost":"run-@RUN@","name":"payment.reference","durable":true,"auto_delete":false,"arguments":{}},
+    {"vhost":"run-@RUN@","name":"payment.refunds","durable":true,"auto_delete":false,"arguments":{"x-dead-letter-exchange":"payment.dead","x-dead-letter-routing-key":"payment.refund.rejected.v1"}},
+    {"vhost":"run-@RUN@","name":"payment.refunds.dead","durable":true,"auto_delete":false,"arguments":{}}
+  ],
+  "bindings": [
+    {"vhost":"run-@RUN@","source":"payment.events","destination":"payment.reference","destination_type":"queue","routing_key":"payment.authorized.v1","arguments":{}},
+    {"vhost":"run-@RUN@","source":"payment.commands","destination":"payment.refunds","destination_type":"queue","routing_key":"payment.refund.v1","arguments":{}},
+    {"vhost":"run-@RUN@","source":"payment.dead","destination":"payment.refunds.dead","destination_type":"queue","routing_key":"payment.refund.rejected.v1","arguments":{}}
+  ]
+}
