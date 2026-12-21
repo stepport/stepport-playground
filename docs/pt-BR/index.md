@@ -13,6 +13,10 @@ de cada servidor. Você também pode [registrar cada criação no PostgreSQL](po
 Execute as [verificações independentes](persistence.md#baseline) separadamente.
 O serviço não depende do StepPort.
 
+Revise a proposta de perfil RabbitMQ para
+[eventos de autorização](rabbitmq.md#authorization) e [comandos de estorno](rabbitmq.md#refund).
+As [verificações HTTP atuais](rabbitmq.md#baseline) dispensam o broker.
+
 Experimente [eventos em tempo real, exportações, recibos binários e anexos](streams.md#overview).
 Confira [validadores, negociação, paginação e relatórios](semantics.md#overview).
 Veja como [verificar imagens versionadas e restaurar uma versão anterior](release.md).
