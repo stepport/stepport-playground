@@ -1,11 +1,13 @@
 <a id="overview"></a>
-# Revise o contrato de pagamentos com RabbitMQ
+# Teste eventos de pagamento com RabbitMQ
 
-Repetir uma requisição pode gerar um segundo evento? Duas entregas podem
-estornar o mesmo pagamento duas vezes? As [verificações HTTP](#baseline)
-já funcionam. O perfil AMQP 0-9-1 e os
-[exemplos versionados](../../contracts/rabbitmq-examples.json) a seguir
-são uma proposta. O serviço ainda não publica nem consome essas mensagens.
+O [perfil isolado AMQP 0-9-1](rabbitmq-run.md#overview) publica um evento
+quando o serviço registra uma nova autorização. Repetir a chave de
+idempotência preserva o resultado HTTP sem publicar novamente.
+Os [exemplos versionados](../../contracts/rabbitmq-examples.json) ainda
+marcam o contrato completo como proposta. A autorização já está disponível.
+O [comando de estorno](#refund) e os [casos de falha](#failure) descrevem
+um consumidor futuro. Os estornos via HTTP funcionam de forma independente.
 
 <a id="baseline"></a>
 ## Verifique o comportamento HTTP e revise os exemplos offline
@@ -14,7 +16,7 @@ Na raiz do repositório, use Go 1.26, Python 3.12 e Docker Compose v2
 com `--wait`. O teste de fumaça faz o build local e remove o próprio projeto.
 
 ```sh
-go test -count=1 -run '^Test(Idempotency|ConcurrentIdempotency|IdempotencyFailureBoundary|PaymentLifecycle)$' ./internal/payments
+go test -count=1 ./internal/payments
 python3 -B scripts/smoke.py
 python3 -B -m unittest discover -s scripts -p 'test_rabbitmq_examples.py'
 ```
@@ -28,7 +30,7 @@ retorna 200 e `REFUNDED`. O segundo retorna 409 `ALREADY_REFUNDED`.
 Experimente o [ciclo de vida via HTTP](index.md#lifecycle) manualmente.
 
 Os [testes offline](../../scripts/test_rabbitmq_examples.py) verificam uma
-representação normalizada em JSON das mensagens propostas. `creation` traz
+representação normalizada em JSON das mensagens. `creation` traz
 apenas os campos HTTP relevantes em `requestHeaders`, `requestBody` e
 `responseBody`. Não envie esse objeto como corpo do POST. Use a
 [requisição completa de pagamento](index.md#payment).
@@ -41,22 +43,37 @@ do broker. Substitua os IDs dos exemplos pelos desta execução.
 ## Prepare uma execução isolada
 
 Mantenha os perfis padrão, de notificações e de persistência sem broker.
-Para o perfil proposto, provisione um virtual host descartável por execução
-com exchanges do tipo `direct` e os vínculos abaixo. Use um cliente AMQP
-comum nas verificações.
+Execute as [verificações independentes](../../scripts/rabbitmq.py) com
+Docker na raiz do repositório. O script cria virtual hosts separados
+com exchanges do tipo `direct` e verifica o roteamento com um cliente
+AMQP comum.
+
+```sh
+python3 -B scripts/rabbitmq.py
+```
+
+O arquivo complementar do Compose define `PLAYGROUND_RABBITMQ_URL`
+com o esquema `amqp`, host, porta, usuário `app`, senha de 64 caracteres
+hexadecimais minúsculos e virtual host com prefixo `run-` seguido de
+32 caracteres hexadecimais minúsculos.
+Deixe a variável sem valor para desativar a publicação. O serviço rejeita
+configurações inválidas e combinações com Redis ou PostgreSQL na
+inicialização. Restrinja o transporte sem criptografia à rede local
+isolada e mantenha a URL fora dos logs.
 
 | Exchange | Chave de roteamento | Destino |
 |---|---|---|
-| `payment.events` | `payment.authorized.v1` | Assinante de referência independente e uma fila separada para o observador |
+| `payment.events` | `payment.authorized.v1` | Assinante independente em `payment.reference` e uma fila separada para o observador |
 | `payment.commands` | `payment.refund.v1` | Fila do serviço `payment.refunds` |
 | `payment.dead` | `payment.refund.rejected.v1` | Fila de mensagens rejeitadas `payment.refunds.dead` |
 
 Quem provisiona a topologia configura também o envio das mensagens
 rejeitadas de `payment.refunds` para `payment.dead` com a chave de rejeição.
 Use credenciais temporárias distintas por função, limitadas à execução.
-O serviço publica eventos e consome comandos de estorno. O publicador de
-teste só pode enviar comandos. Os observadores leem suas próprias filas
-exclusivas com nomes gerados pelo servidor. Nunca vincule um observador à
+O serviço publica eventos. A fila de estornos fica reservada para o
+consumidor. O publicador de teste só pode enviar comandos. Os observadores
+leem suas próprias filas exclusivas com nomes gerados pelo servidor.
+Nunca vincule um observador à
 exchange de comandos nem dispute as entregas da aplicação.
 
 Confira os vínculos e aguarde o registro dos consumidores antes de enviar
@@ -99,18 +116,37 @@ Em requisições simultâneas, identifique essa requisição no histórico do
 banco. Conte antes de comparar os campos para detectar duplicatas mesmo
 quando o ID da mensagem ou da correlação mudar.
 
+<a id="outcomes"></a>
+## Interprete o resultado de uma publicação
+
 Assim que chama o banco, o serviço passa a guardar o resultado daquela
-chave, inclusive erros. Só uma autorização recém-registrada dispara uma
-tentativa de publicação com prazo limitado. Preserve o 201 registrado mesmo
-se a publicação falhar. Registre o resultado separadamente em um histórico
-restrito ao teste. Ative `mandatory` e verifique se a mensagem foi devolvida
-mesmo se o broker confirmar a publicação. Para testar um evento
-sem rota, remova todos os vínculos correspondentes em um ambiente novo.
-Espere uma devolução e nenhuma cópia roteada.
-Se a confirmação se perder, o resultado é incerto e pode já haver uma cópia.
-Repita a chave e confira os totais de uma consulta ao cliente, uma chamada
-ao banco e uma tentativa de publicação. Reiniciar a instância descarta o
-estado em memória.
+chave, inclusive erros. Depois de registrar uma autorização, ele faz uma
+tentativa síncrona de publicação com a opção `mandatory` antes de
+responder. O [publicador](../../internal/payments/rabbitmq.go) usa uma
+conexão e um canal exclusivos por tentativa. O prazo total de 500 ms
+inclui preparação, publicação, confirmação e encerramento, mesmo se
+o cliente HTTP se desconectar. Não há nova tentativa nem publicador em
+segundo plano. Uma falha preserva o pagamento registrado e a resposta 201.
+
+Relacione o ID da resposta ao registro do serviço
+`rabbitmq authorization payment_id=<id> outcome=<outcome>`.
+O registro omite o ID de correlação, as credenciais, a chave de
+idempotência e o corpo.
+
+| Resultado | Evidência |
+|---|---|
+| `confirmed` | O broker confirmou a publicação sem devolução. Verifique o assinante separadamente. |
+| `unroutable` | O broker devolveu a mensagem, mesmo que também tenha confirmado a publicação. |
+| `rejected` | O broker enviou uma confirmação negativa. |
+| `unknown` | A escrita ou a confirmação teve resultado incerto. Uma cópia pode já existir. |
+| `failed` | A preparação ou a conexão falhou antes do envio, inclusive se o ID de correlação exceder 255 bytes. |
+
+O teste de fumaça inicia um ambiente novo sem nenhum vínculo
+correspondente. Ele espera uma [devolução com a opção `mandatory`](https://www.rabbitmq.com/docs/confirms)
+e nenhuma cópia roteada. Vincular um observador a essa rota invalidaria a
+verificação. Repita a chave e confira os totais de uma consulta ao cliente,
+uma chamada ao banco e uma tentativa de publicação. Reiniciar a instância
+descarta o estado em memória.
 
 <a id="refund"></a>
 ## Verifique um comando de estorno

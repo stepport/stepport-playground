@@ -25,6 +25,7 @@ const defaultTimeout = 500 * time.Millisecond
 type Config struct {
 	CustomerURL, BankURL, NotificationURL            string
 	PostgresURL                                      string
+	RabbitMQURL                                      string
 	RedisAddr, RedisRunID, RedisWriterPassword       string
 	ReportRedisAddr, ReportRedisRunID                string
 	ReportRedisWriterPassword, ReportRedisTTLSeconds string
@@ -41,6 +42,7 @@ type Handler struct {
 	bankTimeout          time.Duration
 	insertCreation       func(context.Context, payment) error
 	writeReplay          func(ctx context.Context, key, paymentID string) error
+	publish              authorizationPublisher
 	notifications        notifier
 	streams              streamRegistry
 	reports              reportRegistry
@@ -83,6 +85,16 @@ func New(cfg Config) (*Handler, error) {
 		cfg.ReportRedisWriterPassword != "" || cfg.ReportRedisTTLSeconds != ""
 	if replay && reports || (replay || reports) && cfg.PostgresURL != "" {
 		return nil, errors.New("choose only one of Redis replay, Redis reports or PostgreSQL for this run")
+	}
+	if cfg.RabbitMQURL != "" {
+		if replay || reports || cfg.PostgresURL != "" {
+			return nil, errors.New("run RabbitMQ separately from Redis and PostgreSQL")
+		}
+		publish, err := newAuthorizationPublisher(cfg.RabbitMQURL)
+		if err != nil {
+			return nil, err
+		}
+		s.publish = publish
 	}
 	if reports {
 		write, err := redisReportWriter(cfg)
@@ -278,6 +290,13 @@ func (s *Handler) authorize(ctx context.Context, trace, key string, input reques
 	s.payments.record(p)
 	if p.Status == "AUTHORIZED" {
 		s.notifications.dispatch(p.ID, trace)
+		if s.publish != nil {
+			// A disconnected caller cannot undo an authorization. Keep the key
+			// reserved through one bounded attempt and always retain the 201.
+			publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultTimeout)
+			defer cancel()
+			s.publish(publishCtx, p, trace)
+		}
 	}
 	return creation{payment: p}, true
 }

@@ -2,7 +2,10 @@ module github.com/stepport/stepport-playground
 
 go 1.26.0
 
-require github.com/jackc/pgx/v5 v5.13.0
+require (
+	github.com/jackc/pgx/v5 v5.13.0
+	github.com/rabbitmq/amqp091-go v1.17.0
+)
 
 require (
 	github.com/jackc/pgpassfile v1.0.0 // indirect
