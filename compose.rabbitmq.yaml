@@ -1,0 +1,29 @@
+services:
+  rabbitmq:
+    build: ./rabbitmq
+    ports:
+      - "127.0.0.1:${RABBITMQ_PORT:-0}:5672"
+    tmpfs:
+      # Disposable definitions, data and cookie owned by the pinned Alpine user.
+      - /var/lib/rabbitmq:uid=100,gid=101,mode=0700
+    environment:
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+S 2:2"
+      RABBITMQ_CTL_ERL_ARGS: "+S 1:1"
+      PLAYGROUND_RABBITMQ_RUN_ID: ${PLAYGROUND_RABBITMQ_RUN_ID:?Set a fresh 32-character lowercase hex ID}
+      PLAYGROUND_RABBITMQ_REFERENCE: ${PLAYGROUND_RABBITMQ_REFERENCE:-on}
+      PLAYGROUND_RABBITMQ_APP_PASSWORD: ${PLAYGROUND_RABBITMQ_APP_PASSWORD:?Set a fresh app password}
+      PLAYGROUND_RABBITMQ_PROVISIONER_PASSWORD: ${PLAYGROUND_RABBITMQ_PROVISIONER_PASSWORD:?Set a fresh provisioner password}
+      PLAYGROUND_RABBITMQ_OBSERVER_PASSWORD: ${PLAYGROUND_RABBITMQ_OBSERVER_PASSWORD:?Set a fresh observer password}
+      PLAYGROUND_RABBITMQ_COMMAND_PASSWORD: ${PLAYGROUND_RABBITMQ_COMMAND_PASSWORD:?Set a fresh command password}
+      PLAYGROUND_RABBITMQ_REFERENCE_PASSWORD: ${PLAYGROUND_RABBITMQ_REFERENCE_PASSWORD:?Set a fresh reference password}
+    healthcheck:
+      test: ["CMD", "/check-topology"]
+      interval: 5s
+      timeout: 10s
+      retries: 16
+  playground:
+    environment:
+      PLAYGROUND_RABBITMQ_URL: amqp://app:${PLAYGROUND_RABBITMQ_APP_PASSWORD:?Set a fresh app password}@rabbitmq:5672/run-${PLAYGROUND_RABBITMQ_RUN_ID:?Set a fresh run ID}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
