@@ -17,9 +17,17 @@ import (
 	"time"
 )
 
+type interruption int
+
+const (
+	disconnectPublisher interruption = iota
+	stopPublisher
+	stopConsumer
+)
+
 // Run a disposable copy of the real binary against the same isolated mocks
-// and broker. Only this publisher passes through the loopback proxy.
-func withLostConfirm(t *testing.T, shutdown bool) (string, func(string)) {
+// and broker. Only this process passes through the loopback proxy.
+func withInterruption(t *testing.T, mode interruption) (string, func(string)) {
 	t.Helper()
 	listen := func() net.Listener {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -41,6 +49,9 @@ func withLostConfirm(t *testing.T, shutdown bool) (string, func(string)) {
 		"CUSTOMER_URL=" + first.env("CUSTOMER_URL"), "BANK_URL=" + first.env("BANK_URL"),
 		"PLAYGROUND_RABBITMQ_URL=amqp://app:" + first.env("APP") + "@" + proxy.Addr().String() + "/" + first.env("VHOST"),
 	}
+	if mode == stopConsumer {
+		cmd.Env = append(cmd.Env, "PLAYGROUND_RABBITMQ_TEST_TOKEN="+first.env("TEST_TOKEN"))
+	}
 	var logs bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &logs, &logs
 	reservation.Close()
@@ -51,6 +62,9 @@ func withLostConfirm(t *testing.T, shutdown bool) (string, func(string)) {
 	var exit error
 	go func() { exit = cmd.Wait(); close(done) }()
 	t.Cleanup(func() { cancel(); <-done })
+
+	intercepted := make(chan bool, 1)
+	go func() { intercepted <- interruptFrame(proxy, cmd.Process, mode) }()
 
 	client := http.Client{Timeout: 200 * time.Millisecond}
 	deadline := time.Now().Add(3 * time.Second)
@@ -67,19 +81,17 @@ func withLostConfirm(t *testing.T, shutdown bool) (string, func(string)) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	intercepted := make(chan bool, 1)
-	go func() { intercepted <- dropConfirm(proxy, cmd.Process, shutdown) }()
 	return base, func(id string) {
 		t.Helper()
 		select {
 		case ok := <-intercepted:
 			if !ok {
-				t.Fatal("failed to interrupt a pending publisher confirmation")
+				t.Fatal("failed to interrupt pending AMQP frame")
 			}
-		case <-time.After(time.Second):
-			t.Fatal("pending publication did not finish")
+		case <-time.After(3 * time.Second):
+			t.Fatal("pending AMQP operation did not finish")
 		}
-		if !shutdown && cmd.Process.Signal(syscall.SIGTERM) != nil {
+		if mode == disconnectPublisher && cmd.Process.Signal(syscall.SIGTERM) != nil {
 			t.Fatal("could not stop service")
 		}
 		select {
@@ -91,10 +103,14 @@ func withLostConfirm(t *testing.T, shutdown bool) (string, func(string)) {
 			t.Fatal("service failed to drain in time")
 		}
 		expected := "rabbitmq authorization payment_id=" + id + " outcome=unknown"
-		if strings.Count(logs.String(), "rabbitmq authorization") != 1 || !strings.Contains(logs.String(), expected) {
+		if mode == stopConsumer {
+			if strings.Contains(logs.String(), "rabbitmq") {
+				t.Fatal("unexpected worker shutdown diagnostic")
+			}
+		} else if strings.Count(logs.String(), "rabbitmq authorization") != 1 || !strings.Contains(logs.String(), expected) {
 			t.Fatal("expected one uncertain publication")
 		}
-		for _, private := range []string{"amqp://", first.env("TOKEN"), first.env("APP"), first.env("VHOST")} {
+		for _, private := range []string{"amqp://", "private-refund-trace", "private-broken-body", first.env("TOKEN"), first.env("TEST_TOKEN"), first.env("APP"), first.env("VHOST")} {
 			if strings.Contains(logs.String(), private) {
 				t.Fatal("private fixture data logged")
 			}
@@ -102,10 +118,9 @@ func withLostConfirm(t *testing.T, shutdown bool) (string, func(string)) {
 	}
 }
 
-// Forward AMQP 0-9-1 traffic up to the first server basic.ack. Waiting for
-// that exact frame avoids racing the handshake or dropping the body. Never
-// print frames, which may contain credentials or payment data.
-func dropConfirm(proxy net.Listener, service *os.Process, shutdown bool) bool {
+// Intercept basic.ack for a publisher or basic.deliver for the consumer.
+// Never print frames, which may contain credentials or payment data.
+func interruptFrame(proxy net.Listener, service *os.Process, mode interruption) bool {
 	app, err := proxy.Accept()
 	if err != nil {
 		return false
@@ -117,7 +132,11 @@ func dropConfirm(proxy net.Listener, service *os.Process, shutdown bool) bool {
 		return false
 	}
 	defer broker.Close()
-	deadline := time.Now().Add(2 * time.Second)
+	method := uint16(80) // basic.ack
+	if mode == stopConsumer {
+		method = 60 // basic.deliver
+	}
+	deadline := time.Now().Add(7 * time.Second)
 	app.SetDeadline(deadline)
 	broker.SetDeadline(deadline)
 	drained := make(chan error, 1)
@@ -135,16 +154,16 @@ func dropConfirm(proxy net.Listener, service *os.Process, shutdown bool) bool {
 		if _, err := io.ReadFull(broker, frame); err != nil || frame[size] != 0xce {
 			return false
 		}
-		if header[0] == 1 && size == 13 && binary.BigEndian.Uint16(frame[:2]) == 60 && binary.BigEndian.Uint16(frame[2:4]) == 80 {
-			if !shutdown {
+		if header[0] == 1 && size >= 4 && binary.BigEndian.Uint16(frame[:2]) == 60 && binary.BigEndian.Uint16(frame[2:4]) == method {
+			if mode == disconnectPublisher {
 				// Close the publisher socket before forwarding its confirm.
 				return true
 			}
 			if service.Signal(syscall.SIGTERM) != nil {
 				return false
 			}
-			// Keep withholding the confirm through graceful shutdown. Require
-			// the publisher itself to close the socket on its own deadline.
+			// Keep withholding the frame. The service must close its own
+			// socket on SIGTERM before we release the broker connection.
 			return <-drained == nil
 		}
 		if _, err := app.Write(header[:]); err != nil {
