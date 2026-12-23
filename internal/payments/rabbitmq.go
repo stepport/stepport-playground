@@ -25,7 +25,7 @@ var (
 
 // Accept only the application role and disposable vhost from the local profile.
 // Discard parser and driver diagnostics, which can include the URL or credentials.
-func newAuthorizationPublisher(raw string) (authorizationPublisher, error) {
+func rabbitAddress(raw string) (*url.URL, error) {
 	invalid := errors.New("PLAYGROUND_RABBITMQ_URL must use the profile's AMQP address, app credentials and run vhost")
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "amqp" || u.Hostname() == "" || u.User.Username() != "app" ||
@@ -37,10 +37,14 @@ func newAuthorizationPublisher(raw string) (authorizationPublisher, error) {
 	if err != nil || port == 0 || !rabbitPassword.MatchString(password) {
 		return nil, invalid
 	}
+	return u, nil
+}
+
+func authorizationEvents(u *url.URL) authorizationPublisher {
 	return func(ctx context.Context, p payment, trace string) {
 		outcome := publishAuthorization(ctx, u, p, trace)
 		log.Printf("rabbitmq authorization payment_id=%s outcome=%s", p.ID, outcome)
-	}, nil
+	}
 }
 
 func authorizationMessage(p payment, trace string) (amqp.Publishing, error) {

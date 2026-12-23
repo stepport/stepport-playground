@@ -68,7 +68,10 @@ func (s stack) channel(t *testing.T, role string) *amqp.Channel {
 	if err != nil {
 		t.Fatalf("could not open %s connection", role)
 	}
+	// Bound protocol calls too, including synchronous confirm and QoS setup.
+	timer := time.AfterFunc(10*time.Second, func() { _ = c.CloseDeadline(time.Now()) })
 	t.Cleanup(func() {
+		timer.Stop()
 		if err := c.CloseDeadline(time.Now().Add(2 * time.Second)); err != nil {
 			t.Error("connection shutdown failed")
 		}
@@ -101,12 +104,16 @@ func TestAccess(t *testing.T) {
 		}
 		requireDenied(t, err)
 	}
-	for _, role := range []string{"command", "app", "observer"} {
+	for _, role := range []string{"command", "app", "observer", "dead"} {
 		_, _, err := first.channel(t, role).Get(queue, true)
 		requireDenied(t, err)
 	}
-	for _, role := range []string{"reference", "command", "observer"} {
+	for _, role := range []string{"reference", "command", "observer", "dead"} {
 		_, _, err := first.channel(t, role).Get("payment.refunds", true)
+		requireDenied(t, err)
+	}
+	for _, role := range []string{"reference", "command", "observer", "app"} {
+		_, _, err := first.channel(t, role).Get("payment.refunds.dead", true)
 		requireDenied(t, err)
 	}
 	observer := first.channel(t, "observer")
@@ -115,7 +122,7 @@ func TestAccess(t *testing.T) {
 		t.Fatal("missing exclusive queue")
 	}
 	requireDenied(t, observer.QueueBind(own.Name, "payment.refund.v1", "payment.commands", false, nil))
-	for _, role := range []string{"observer", "command", "reference"} {
+	for _, role := range []string{"observer", "command", "reference", "dead"} {
 		ch := first.channel(t, role)
 		closed := ch.NotifyClose(make(chan *amqp.Error, 1))
 		if err := ch.PublishWithContext(t.Context(), exchange, "forbidden", false, false, amqp.Publishing{}); err != nil {

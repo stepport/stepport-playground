@@ -25,7 +25,7 @@ const defaultTimeout = 500 * time.Millisecond
 type Config struct {
 	CustomerURL, BankURL, NotificationURL            string
 	PostgresURL                                      string
-	RabbitMQURL                                      string
+	RabbitMQURL, RabbitMQTestToken                   string
 	RedisAddr, RedisRunID, RedisWriterPassword       string
 	ReportRedisAddr, ReportRedisRunID                string
 	ReportRedisWriterPassword, ReportRedisTTLSeconds string
@@ -43,13 +43,14 @@ type Handler struct {
 	insertCreation       func(context.Context, payment) error
 	writeReplay          func(ctx context.Context, key, paymentID string) error
 	publish              authorizationPublisher
+	refunds              *refundWorker
 	notifications        notifier
 	streams              streamRegistry
 	reports              reportRegistry
 	cursorKey            [32]byte
 }
 
-// New creates an isolated payment store. Call Close to stop reports, streams and notifications.
+// New creates an isolated payment store. Call Close to stop all workers.
 func New(cfg Config) (*Handler, error) {
 	if cfg.Token == "" || strings.ContainsAny(cfg.Token, " \t\r\n") {
 		return nil, errors.New("PLAYGROUND_TOKEN must be a nonempty token without whitespace")
@@ -86,15 +87,25 @@ func New(cfg Config) (*Handler, error) {
 	if replay && reports || (replay || reports) && cfg.PostgresURL != "" {
 		return nil, errors.New("choose only one of Redis replay, Redis reports or PostgreSQL for this run")
 	}
+	var broker *url.URL
 	if cfg.RabbitMQURL != "" {
 		if replay || reports || cfg.PostgresURL != "" {
 			return nil, errors.New("run RabbitMQ separately from Redis and PostgreSQL")
 		}
-		publish, err := newAuthorizationPublisher(cfg.RabbitMQURL)
+		var err error
+		broker, err = rabbitAddress(cfg.RabbitMQURL)
 		if err != nil {
 			return nil, err
 		}
-		s.publish = publish
+		s.publish = authorizationEvents(broker)
+	}
+	if cfg.RabbitMQTestToken != "" {
+		if broker == nil || !rabbitPassword.MatchString(cfg.RabbitMQTestToken) || cfg.RabbitMQTestToken == cfg.Token {
+			return nil, errors.New("PLAYGROUND_RABBITMQ_TEST_TOKEN requires RabbitMQ and a distinct 64-character lowercase hex token")
+		}
+		if password, _ := broker.User.Password(); password == cfg.RabbitMQTestToken {
+			return nil, errors.New("PLAYGROUND_RABBITMQ_TEST_TOKEN must differ from the broker password")
+		}
 	}
 	if reports {
 		write, err := redisReportWriter(cfg)
@@ -122,6 +133,10 @@ func New(cfg Config) (*Handler, error) {
 		s.notifications.ctx, s.notifications.cancel = context.WithCancel(context.Background())
 	}
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		if s.refunds != nil && !s.refunds.ready.Load() {
+			fail(w, http.StatusServiceUnavailable, "CONSUMER_UNAVAILABLE")
+			return
+		}
 		respond(w, http.StatusOK, map[string]string{"status": "UP"})
 	})
 	mux.HandleFunc("POST /payments", s.protect(s.create))
@@ -136,6 +151,10 @@ func New(cfg Config) (*Handler, error) {
 	s.registerStreams(mux)
 	rand.Read(s.cursorKey[:])
 	registerTestRoutes(mux, s)
+	if cfg.RabbitMQTestToken != "" {
+		s.registerRefundControls(cfg.RabbitMQTestToken)
+		s.refunds = startRefundWorker(broker, &s.payments)
+	}
 	return s, nil
 }
 
@@ -144,9 +163,13 @@ func (s *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Handler) protect(next http.HandlerFunc) http.HandlerFunc {
+	return protectWith(s.token, next)
+}
+
+func protectWith(token string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Values("Authorization")
-		if len(auth) != 1 || subtle.ConstantTimeCompare([]byte(auth[0]), []byte("Bearer "+s.token)) != 1 {
+		if len(auth) != 1 || subtle.ConstantTimeCompare([]byte(auth[0]), []byte("Bearer "+token)) != 1 {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			fail(w, http.StatusUnauthorized, "UNAUTHORIZED")
 			return

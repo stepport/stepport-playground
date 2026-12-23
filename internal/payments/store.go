@@ -26,6 +26,7 @@ type store struct {
 	mu       sync.RWMutex
 	entries  map[string]payment
 	attempts map[string]*attempt
+	refunds  map[string]*refundRecord
 }
 
 func newPayment(input request, decision string) payment {
@@ -130,6 +131,12 @@ func (s *store) describe(id, text string, tags []string) (payment, string) {
 func (s *store) refund(id string) (payment, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.refundLocked(id)
+}
+
+// HTTP refunds and AMQP commands share this single compare-and-commit.
+// The caller holds mu through any accompanying command record update.
+func (s *store) refundLocked(id string) (payment, string) {
 	p, ok := s.entries[id]
 	switch {
 	case !ok:

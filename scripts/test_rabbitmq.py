@@ -20,6 +20,10 @@ class RabbitMQFixtureTest(unittest.TestCase):
             self.assertRegex(run_id, r"^[0-9a-f]{32}$")
             self.assertNotIn(run_id, values)
             values.add(run_id)
+            for name in ("PLAYGROUND_TOKEN", "PLAYGROUND_RABBITMQ_TEST_TOKEN"):
+                self.assertRegex(env[name], r"^[0-9a-f]{64}$")
+                self.assertNotIn(env[name], values)
+                values.add(env[name])
             for role in rabbitmq.ROLES:
                 password = env[f"PLAYGROUND_RABBITMQ_{role}_PASSWORD"]
                 self.assertRegex(password, r"^[0-9a-f]{64}$")
@@ -73,6 +77,20 @@ class RabbitMQFixtureTest(unittest.TestCase):
         self.assertEqual((probe.get_method(), probe.selector), ("GET", "/rabbitmq-ready"))
         self.assertEqual(probe.get_header("X-correlation-id"), "fixture-ready")
 
+    def test_stop_requires_a_clean_exit_and_drained_queues(self):
+        env = rabbitmq.environment("on")
+        queues = [{"name": name, "consumers": 0, "messages": 0}
+                  for name in ("payment.refunds", "payment.refunds.dead")]
+        rabbitmq.stop_worker(Mock(side_effect=["", "exited 0", json.dumps(queues)]), env)
+        with self.assertRaisesRegex(RuntimeError, "exit cleanly"):
+            rabbitmq.stop_worker(Mock(side_effect=["", "exited 137"]), env)
+        for row in queues:
+            for field in ("messages", "consumers"):
+                row[field] = 1
+                with self.assertRaisesRegex(RuntimeError, "drained refund"):
+                    rabbitmq.stop_worker(Mock(side_effect=["", "exited 0", json.dumps(queues)]), env)
+                row[field] = 0
+
     def test_bindings_follow_versioned_examples(self):
         root = Path(__file__).resolve().parents[1]
         contract = json.loads((root / "contracts/rabbitmq-examples.json").read_text(encoding="utf-8"))
@@ -84,6 +102,7 @@ class RabbitMQFixtureTest(unittest.TestCase):
             self.assertEqual(bindings, [(message["exchange"], message["routingKey"])])
         refunds = next(q for q in fixture["queues"] if q["name"] == "payment.refunds")
         self.assertEqual(refunds["arguments"], {
+            "x-queue-type": "classic",
             "x-dead-letter-exchange": contract["rejected"]["exchange"],
             "x-dead-letter-routing-key": contract["rejected"]["routingKey"],
         })
@@ -108,9 +127,9 @@ class PaymentEvidenceTest(unittest.TestCase):
                 request["request"]["headers"]["X-Correlation-ID"] = trace
                 self.history[service].append(request)
             if name not in ("lost", "shutdown"):
-                status = "DECLINED" if name == "decline" else "AUTHORIZED"
+                status = "DECLINED" if name == "decline" else "REFUNDED"
                 self.payments.append({"id": name, "status": status})
-                if status == "AUTHORIZED":
+                if status == "REFUNDED":
                     self.logs += f"rabbitmq authorization payment_id={name} outcome=confirmed\n"
 
     def verify(self):
@@ -137,6 +156,19 @@ class PaymentEvidenceTest(unittest.TestCase):
         self.logs += self.logs.splitlines()[0]
         with self.assertRaisesRegex(ValueError, "one confirmed attempt"):
             self.verify()
+
+    def test_unapplied_refund_and_private_command_data(self):
+        self.payments[0]["status"] = "AUTHORIZED"
+        with self.assertRaisesRegex(ValueError, "recorded decisions"):
+            self.verify()
+        self.payments[0]["status"] = "REFUNDED"
+        for private in (self.env["PLAYGROUND_RABBITMQ_TEST_TOKEN"], "private-broken-body", "private-refund-trace"):
+            logs = self.logs
+            self.logs += private
+            with self.assertRaisesRegex(ValueError, "Private fixture") as caught:
+                self.verify()
+            self.assertNotIn(private, str(caught.exception))
+            self.logs = logs
 
     def test_recorded_id_and_secret_leak(self):
         self.payments[1]["id"] = "original"

@@ -24,8 +24,13 @@ type observation struct {
 // every delivery on the isolated route before inspecting any of its fields.
 func observe(t *testing.T, s stack) func() []amqp.Delivery {
 	t.Helper()
-	ch := s.channel(t, "reference")
-	events := subscribe(t, ch, queue)
+	return observeQueue(t, s, "reference", queue)
+}
+
+func observeQueue(t *testing.T, s stack, role, name string) func() []amqp.Delivery {
+	t.Helper()
+	ch := s.channel(t, role)
+	events := subscribe(t, ch, name)
 	deadline := time.Now().Add(window)
 	done := make(chan observation, 1)
 	go func() { done <- collect(events, deadline) }()
@@ -186,6 +191,10 @@ func TestPayments(t *testing.T) {
 			report[name] = evidence{id, trace}
 		})
 	}
+	if t.Failed() {
+		return
+	}
+	t.Run("commands", func(t *testing.T) { verifyCommands(t, report) })
 	file, err := os.OpenFile(first.env("REPORT"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		t.Fatal("could not create isolated evidence")

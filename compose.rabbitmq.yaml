@@ -15,6 +15,7 @@ services:
       PLAYGROUND_RABBITMQ_PROVISIONER_PASSWORD: ${PLAYGROUND_RABBITMQ_PROVISIONER_PASSWORD:?Set a fresh provisioner password}
       PLAYGROUND_RABBITMQ_OBSERVER_PASSWORD: ${PLAYGROUND_RABBITMQ_OBSERVER_PASSWORD:?Set a fresh observer password}
       PLAYGROUND_RABBITMQ_COMMAND_PASSWORD: ${PLAYGROUND_RABBITMQ_COMMAND_PASSWORD:?Set a fresh command password}
+      PLAYGROUND_RABBITMQ_DEAD_PASSWORD: ${PLAYGROUND_RABBITMQ_DEAD_PASSWORD:?Set a fresh dead-letter reader password}
       PLAYGROUND_RABBITMQ_REFERENCE_PASSWORD: ${PLAYGROUND_RABBITMQ_REFERENCE_PASSWORD:?Set a fresh reference password}
     healthcheck:
       test: ["CMD", "/check-topology"]
@@ -23,6 +24,7 @@ services:
       retries: 16
   playground:
     environment:
+      PLAYGROUND_RABBITMQ_TEST_TOKEN: ${PLAYGROUND_RABBITMQ_TEST_TOKEN:-}
       PLAYGROUND_RABBITMQ_URL: amqp://app:${PLAYGROUND_RABBITMQ_APP_PASSWORD:?Set a fresh app password}@rabbitmq:5672/run-${PLAYGROUND_RABBITMQ_RUN_ID:?Set a fresh run ID}
     depends_on:
       rabbitmq:
