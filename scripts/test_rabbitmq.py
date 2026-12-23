@@ -1,12 +1,14 @@
 """Validate the runner's isolation and cleanup without starting Docker."""
 
+import io
 import json
 from pathlib import Path
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import rabbitmq
+from test_smoke import event, journal
 
 
 class RabbitMQFixtureTest(unittest.TestCase):
@@ -40,6 +42,37 @@ class RabbitMQFixtureTest(unittest.TestCase):
             self.assertEqual(down[-4:], ["down", "--volumes", "--rmi", "local"])
             self.assertNotIn(env["PLAYGROUND_TOKEN"], " ".join(up))
 
+    def test_broker_deadline_requires_one_running_container(self):
+        for state in ("", "exited unhealthy", "running healthy\nrunning healthy"):
+            with self.assertRaisesRegex(RuntimeError, "one running broker"):
+                rabbitmq.wait_for_broker(Mock(return_value=state), 1)
+        for state in ("running starting", "running unhealthy"):
+            with self.assertRaises(TimeoutError):
+                rabbitmq.wait_for_broker(Mock(return_value=state), 0)
+        rabbitmq.wait_for_broker(Mock(return_value="running healthy"), 1)
+
+    @patch("rabbitmq.checked_open")
+    def test_start_requires_two_clean_journals(self, checked_open):
+        compose = Mock(side_effect=["", "running healthy", *(["127.0.0.1:12345"] * 3)])
+        checked_open.side_effect = [io.BytesIO(json.dumps(journal()).encode()),
+                                    io.BytesIO(json.dumps(journal({"id": "stale"})).encode())]
+        with self.assertRaisesRegex(ValueError, "bank received 1 calls, expected 0"):
+            rabbitmq.start(compose, rabbitmq.environment("on"), "A_")
+        requests = [call.args[1] for call in checked_open.call_args_list]
+        self.assertEqual([(r.get_method(), r.selector) for r in requests],
+                         [("GET", "/__admin/requests")] * 2)
+
+    @patch("rabbitmq.checked_open")
+    def test_readiness_probe_is_separate_from_payment_calls(self, checked_open):
+        checked_open.side_effect = [io.BytesIO(), io.BytesIO()]
+        rabbitmq.check_customer_route("http://customer")
+        create, probe = (call.args[1] for call in checked_open.call_args_list)
+        self.assertEqual((create.get_method(), create.selector), ("POST", "/__admin/mappings"))
+        self.assertEqual(json.loads(create.data), {"request": {"method": "GET", "url": "/rabbitmq-ready"},
+                                                  "response": {"status": 204}})
+        self.assertEqual((probe.get_method(), probe.selector), ("GET", "/rabbitmq-ready"))
+        self.assertEqual(probe.get_header("X-correlation-id"), "fixture-ready")
+
     def test_bindings_follow_versioned_examples(self):
         root = Path(__file__).resolve().parents[1]
         contract = json.loads((root / "contracts/rabbitmq-examples.json").read_text(encoding="utf-8"))
@@ -54,3 +87,63 @@ class RabbitMQFixtureTest(unittest.TestCase):
             "x-dead-letter-exchange": contract["rejected"]["exchange"],
             "x-dead-letter-routing-key": contract["rejected"]["routingKey"],
         })
+
+class PaymentEvidenceTest(unittest.TestCase):
+    def setUp(self):
+        self.env = rabbitmq.environment("on")
+        self.report = {}
+        self.logs = ""
+        self.payments = []
+        probe = event("ready", "GET", "/rabbitmq-ready", 204)
+        probe["request"]["headers"]["X-Correlation-ID"] = "fixture-ready"
+        self.history = {"customer": [probe], "bank": []}
+        for name in ("original", "independent", "race", "decline", "lost", "shutdown"):
+            trace = "right" if name == "race" else name
+            self.report[name] = {"id": name, "trace": trace}
+            body = {"customerId": rabbitmq.CUSTOMER, "currency": "BRL",
+                    "amount": 9999 if name == "decline" else 1250}
+            lookup = event(name, "GET", "/customers/" + rabbitmq.CUSTOMER, 200)
+            charge = event(name, "POST", "/authorizations", 200, body)
+            for service, request in (("customer", lookup), ("bank", charge)):
+                request["request"]["headers"]["X-Correlation-ID"] = trace
+                self.history[service].append(request)
+            if name not in ("lost", "shutdown"):
+                status = "DECLINED" if name == "decline" else "AUTHORIZED"
+                self.payments.append({"id": name, "status": status})
+                if status == "AUTHORIZED":
+                    self.logs += f"rabbitmq authorization payment_id={name} outcome=confirmed\n"
+
+    def verify(self):
+        urls = {name: "http://" + name for name in ("customer", "bank", "playground")}
+        replies = [journal(*reversed(events)) for events in self.history.values()] + [self.payments]
+        with patch("rabbitmq.checked_open", side_effect=[io.BytesIO(json.dumps(r).encode()) for r in replies]):
+            rabbitmq.verify_publication(Mock(return_value=self.logs), self.env, urls, "confirmed", self.report)
+
+    def test_compare_winning_trace_with_both_journals(self):
+        self.verify()
+        for service, index in (("customer", 3), ("bank", 2)):
+            headers = self.history[service][index]["request"]["headers"]
+            headers["X-Correlation-ID"] = "left"
+            with self.assertRaisesRegex(ValueError, f"{service} call {index + 1}: unexpected correlation"):
+                self.verify()
+            headers["X-Correlation-ID"] = "right"
+
+    def test_extra_calls_and_publication_fail_independently(self):
+        for service, events in self.history.items():
+            events.append(dict(events[0], id="replay"))
+            with self.assertRaisesRegex(ValueError, service + f" received {len(events)} calls"):
+                self.verify()
+            events.pop()
+        self.logs += self.logs.splitlines()[0]
+        with self.assertRaisesRegex(ValueError, "one confirmed attempt"):
+            self.verify()
+
+    def test_recorded_id_and_secret_leak(self):
+        self.payments[1]["id"] = "original"
+        with self.assertRaisesRegex(ValueError, "recorded decisions"):
+            self.verify()
+        self.payments[1]["id"] = "independent"
+        self.logs += self.env["PLAYGROUND_TOKEN"]
+        with self.assertRaisesRegex(ValueError, "Private fixture") as caught:
+            self.verify()
+        self.assertNotIn(self.env["PLAYGROUND_TOKEN"], str(caught.exception))

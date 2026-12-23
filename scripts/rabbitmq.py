@@ -3,9 +3,12 @@
 from contextlib import contextmanager
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import subprocess
+from tempfile import TemporaryDirectory
+import time
 from urllib.request import Request
 
 from smoke import CUSTOMER, Call, check_history, checked_open, smoke_opener, unique_fields
@@ -51,6 +54,22 @@ def project(reference="on"):
         compose("down", "--volumes", "--rmi", "local", timeout=90)
 
 
+def wait_for_broker(compose, seconds):
+    # Some Compose versions report success when --wait-timeout expires.
+    # Require a running container and observe its health independently.
+    deadline = time.monotonic() + seconds
+    while True:
+        state = compose("ps", "--format", "{{.State}} {{.Health}}", "rabbitmq", timeout=5).strip()
+        if state == "running healthy":
+            return
+        if state not in ("running starting", "running unhealthy"):
+            raise RuntimeError("Expected one running broker with a health check")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Broker did not become ready")
+        time.sleep(min(remaining, 0.2))
+
+
 def startup_controls():
     with project() as (compose, env):
         compose("build", "rabbitmq", timeout=300)
@@ -58,13 +77,35 @@ def startup_controls():
                 overrides={"PLAYGROUND_RABBITMQ_APP_PASSWORD": env["PLAYGROUND_RABBITMQ_OBSERVER_PASSWORD"]},
                 failure="Invalid RabbitMQ fixture configuration")
         # Force a readiness timeout even when the broker starts very quickly.
-        compose("up", "--wait", "--wait-timeout", "1", "rabbitmq",
-                stdin='services: {rabbitmq: {healthcheck: {test: ["CMD", "false"]}}}',
-                failure=r"not healthy after|timed out|timeout|deadline exceeded")
+        compose("up", "--detach", "rabbitmq",
+                stdin='services: {rabbitmq: {healthcheck: {test: ["CMD", "false"]}}}')
+        try:
+            wait_for_broker(compose, 1)
+        except TimeoutError:
+            return
+        raise RuntimeError("Broker with a failing health check reported ready")
+
+
+PROBE = Call("GET", "/rabbitmq-ready", 204, "fixture-ready")
+
+
+def check_customer_route(url):
+    # The admin API can be healthy before Jetty has served its first stub.
+    # Exercise that path before the service's 500 ms customer timeout applies.
+    mapping = {"request": {"method": PROBE.method, "url": PROBE.path},
+               "response": {"status": PROBE.status}}
+    create = Request(url + "/__admin/mappings", data=json.dumps(mapping).encode(),
+                     headers={"Content-Type": "application/json"})
+    with checked_open(smoke_opener(), create, 201, "Install readiness mapping"):
+        pass
+    probe = Request(url + PROBE.path, headers={"X-Correlation-ID": PROBE.trace})
+    with checked_open(smoke_opener(), probe, PROBE.status, "Check customer routing"):
+        pass
 
 
 def start(compose, env, prefix):
     compose("up", "--build", "--wait", "--wait-timeout", "120", timeout=420)
+    wait_for_broker(compose, 5)
 
     def address(name, port):
         value = compose("port", name, port).strip()
@@ -73,6 +114,13 @@ def start(compose, env, prefix):
         return value
 
     urls = {name: "http://" + address(name, "8080") for name in ("playground", "customer", "bank")}
+    # Require a clean, responsive journal before any payment action. These
+    # admin reads make no customer lookup or authorization and never reset data.
+    for service in ("customer", "bank"):
+        request = Request(urls[service] + "/__admin/requests")
+        with checked_open(smoke_opener(), request, 200, "Check empty journal") as response:
+            check_history(service, json.load(response, object_pairs_hook=unique_fields), [])
+    check_customer_route(urls["customer"])
     inputs = {prefix + "HTTP": urls["playground"], prefix + "TOKEN": env["PLAYGROUND_TOKEN"],
               prefix + "BROKER": address("rabbitmq", "5672"),
               prefix + "VHOST": "run-" + env["PLAYGROUND_RABBITMQ_RUN_ID"]}
@@ -81,7 +129,7 @@ def start(compose, env, prefix):
     return urls, inputs
 
 
-def verify_publication(compose, env, urls, outcome):
+def verify_publication(compose, env, urls, outcome, report):
     def read(service, path):
         request = Request(urls[service] + path)
         if service == "playground":
@@ -90,18 +138,25 @@ def verify_publication(compose, env, urls, outcome):
         with checked_open(smoke_opener(), request, 200, "Check payment history") as response:
             return json.load(response, object_pairs_hook=unique_fields)
 
-    customers, banks = [], []
-    amounts = [1250, 9999] if outcome == "confirmed" else [1250]
-    for amount in amounts:
-        trace = f"auth-{amount}"
+    # Include the two isolated binaries in WireMock totals. They have their
+    # own in-memory stores and logs. Never filter either journal by trace.
+    cases = ["original", "independent", "race", "decline", "lost", "shutdown"] if outcome == "confirmed" else ["unroutable"]
+    customers, banks = [PROBE], []
+    for name in cases:
+        amount = 9999 if name == "decline" else 1250
+        trace = report[name]["trace"]
+        if trace not in (("left", "right") if name == "race" else (name,)):
+            raise ValueError("Unexpected authorization trace")
         customers.append(Call("GET", "/customers/" + CUSTOMER, 200, trace))
         banks.append(Call("POST", "/authorizations", 200, trace,
                           {"customerId": CUSTOMER, "amount": amount, "currency": "BRL"}))
     check_history("customer", read("customer", "/__admin/requests"), customers)
     check_history("bank", read("bank", "/__admin/requests"), banks)
+
     payments = read("playground", "/payments")
-    authorized = [p["id"] for p in payments if p["status"] == "AUTHORIZED"]
-    if len(payments) != len(amounts) or len(authorized) != 1:
+    expected = {report[name]["id"]: "DECLINED" if name == "decline" else "AUTHORIZED"
+                for name in cases if name not in ("lost", "shutdown")}
+    if len(payments) != len(expected) or {p["id"]: p["status"] for p in payments} != expected:
         raise ValueError("Unexpected recorded decisions")
 
     logs = compose("logs", "--no-color", "playground")
@@ -109,9 +164,27 @@ def verify_publication(compose, env, urls, outcome):
     private.extend(env[f"PLAYGROUND_RABBITMQ_{role}_PASSWORD"] for role in ROLES)
     if any(value in logs for value in private):
         raise ValueError("Private fixture data logged")
-    record = f"rabbitmq authorization payment_id={authorized[0]} outcome={outcome}"
-    if logs.count("rabbitmq authorization") != 1 or record not in logs:
-        raise ValueError(f"Expected one {outcome} authorization attempt including replay")
+    records = [f"rabbitmq authorization payment_id={payment} outcome={outcome}"
+               for payment, status in expected.items() if status == "AUTHORIZED"]
+    if logs.count("rabbitmq authorization") != len(records) or any(record not in logs for record in records):
+        raise ValueError(f"Expected one {outcome} attempt per new authorization")
+
+
+def verify_stacks(primary, left, right):
+    with TemporaryDirectory() as directory:
+        server = Path(directory) / "playground"
+        evidence = Path(directory) / "payments.json"
+        subprocess.run(["go", "build", "-o", server, "./cmd/playground"], check=True, timeout=180)
+        inputs = dict(A_CUSTOMER_URL=primary["customer"], A_BANK_URL=primary["bank"],
+                      A_SERVER=str(server), A_REPORT=str(evidence))
+        subprocess.run(["go", "test", "-race", "-v", "-count=1", "-timeout=90s", "-tags=rabbitmq", "./rabbitmq"],
+                       env=os.environ | left | right | inputs, check=True, timeout=300)
+        report = json.loads(evidence.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    cases = {"original", "independent", "race", "decline", "invalid", "unroutable", "lost", "shutdown"}
+    if (set(report) != cases or report["invalid"]["id"] or
+            len({entry["id"] for entry in report.values()}) != len(cases)):
+        raise ValueError("Incomplete or overlapping payment evidence")
+    return report
 
 
 def run():
@@ -119,11 +192,10 @@ def run():
     with project() as (a, first), project("off") as (b, second):
         primary, left = start(a, first, "A_")
         isolated, right = start(b, second, "B_")
-        subprocess.run(["go", "test", "-v", "-count=1", "-timeout=60s", "-tags=rabbitmq", "./rabbitmq"],
-                       env=os.environ | left | right, check=True, timeout=240)
-        verify_publication(a, first, primary, "confirmed")
-        verify_publication(b, second, isolated, "unroutable")
-    print("Verified RabbitMQ isolation, access, publication, replay and mandatory returns.")
+        report = verify_stacks(primary, left, right)
+        verify_publication(a, first, primary, "confirmed", report)
+        verify_publication(b, second, isolated, "unroutable", report)
+    print("Verified RabbitMQ isolation, replay, competing requests, mandatory returns, lost confirms and shutdown.")
 
 
 if __name__ == "__main__":

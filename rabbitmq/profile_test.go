@@ -39,6 +39,12 @@ func TestMain(m *testing.M) {
 	// local developer's broker. Accept only the two loopback fixtures.
 	host := regexp.MustCompile(`^127\.0\.0\.1:[1-9][0-9]{0,4}$`)
 	vhost := regexp.MustCompile(`^run-[0-9a-f]{32}$`)
+	for _, endpoint := range []string{first.env("CUSTOMER_URL"), first.env("BANK_URL")} {
+		if !host.MatchString(strings.TrimPrefix(endpoint, "http://")) {
+			fmt.Fprintln(os.Stderr, "Expected isolated loopback mocks.")
+			os.Exit(1)
+		}
+	}
 	for _, s := range []stack{first, second} {
 		if !host.MatchString(s.env("BROKER")) || !vhost.MatchString(s.env("VHOST")) ||
 			!host.MatchString(strings.TrimPrefix(s.env("HTTP"), "http://")) {
@@ -202,41 +208,62 @@ func exactJSON(raw []byte, want map[string]any) bool {
 	return len(want) == 0 && err == nil && end == json.Delim('}') && dec.Decode(new(any)) == io.EOF
 }
 
-func create(t *testing.T, s stack, amount int, status, trace string) string {
-	t.Helper()
+type paymentRequest struct {
+	amount         int
+	status         string
+	trace          string
+	idempotencyKey string
+}
+
+func post(t *testing.T, base, token string, input paymentRequest) (string, error) {
 	const customer = "11111111-1111-4111-8111-111111111111"
-	body := fmt.Sprintf(`{"customerId":%q,"amount":%d,"currency":"BRL"}`, customer, amount)
-	req, err := http.NewRequestWithContext(t.Context(), "POST", s.env("HTTP")+"/payments", strings.NewReader(body))
+	body := fmt.Sprintf(`{"customerId":%q,"amount":%d,"currency":"BRL"}`, customer, input.amount)
+	req, err := http.NewRequestWithContext(t.Context(), "POST", base+"/payments", strings.NewReader(body))
 	if err != nil {
-		t.Fatal("invalid fixture address")
+		return "", errors.New("invalid fixture address")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+s.env("TOKEN"))
-	req.Header.Set("X-Correlation-ID", trace)
-	req.Header.Set("Idempotency-Key", s.env("VHOST")+"-"+strconv.Itoa(amount))
-	client := &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Correlation-ID", input.trace)
+	req.Header.Set("Idempotency-Key", input.idempotencyKey)
+	// A transport cannot transparently replay a keyed request on a fresh socket.
+	client := &http.Client{
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		Timeout:       2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatal("payment request failed")
+		return "", errors.New("payment request failed")
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
-	if err != nil || len(raw) > 8192 || resp.Header.Get("X-Correlation-ID") != trace {
-		t.Fatal("invalid response or trace")
+	if err != nil || len(raw) > 8192 || !reflect.DeepEqual(resp.Header.Values("X-Correlation-ID"), []string{input.trace}) {
+		return "", errors.New("invalid response or trace")
 	}
-	if amount == 0 {
-		if resp.StatusCode != 400 || !exactJSON(raw, map[string]any{"code": "INVALID_AMOUNT"}) {
-			t.Fatal("expected invalid amount")
+	if input.status == "INVALID_AMOUNT" || input.status == "IDEMPOTENCY_CONFLICT" {
+		status := http.StatusBadRequest
+		if input.status == "IDEMPOTENCY_CONFLICT" {
+			status = http.StatusConflict
 		}
-		return ""
+		if resp.StatusCode != status || len(resp.Header.Values("Location")) != 0 || !exactJSON(raw, map[string]any{"code": input.status}) {
+			return "", errors.New("expected " + input.status)
+		}
+		return "", nil
 	}
 	id, ok := strings.CutPrefix(resp.Header.Get("Location"), "/payments/")
-	if resp.StatusCode != 201 || !ok || !uuid.MatchString(id) || !exactJSON(raw, map[string]any{
-		"id": id, "customerId": customer, "amount": json.Number(strconv.Itoa(amount)), "currency": "BRL", "status": status,
-	}) {
-		t.Fatal("payment creation or replay mismatch")
+	if resp.StatusCode != 201 {
+		if resp.StatusCode == 504 && exactJSON(raw, map[string]any{"code": "CUSTOMER_TIMEOUT"}) {
+			return "", errors.New("payment request returned HTTP 504 (customer timeout)")
+		}
+		return "", fmt.Errorf("payment request expected HTTP 201, received %d", resp.StatusCode)
 	}
-	return id
+	if len(resp.Header.Values("Location")) != 1 || !ok || !uuid.MatchString(id) || !exactJSON(raw, map[string]any{
+		"id": id, "customerId": customer, "amount": json.Number(strconv.Itoa(input.amount)), "currency": "BRL", "status": input.status,
+	}) {
+		return "", errors.New("payment creation or replay mismatch")
+	}
+	return id, nil
 }
 
 func verifyDelivery(t *testing.T, d amqp.Delivery, id, trace string) {
@@ -246,64 +273,5 @@ func verifyDelivery(t *testing.T, d amqp.Delivery, id, trace string) {
 		!reflect.DeepEqual(d.Headers, amqp.Table{"schemaVersion": int32(1)}) ||
 		!exactJSON(d.Body, map[string]any{"paymentId": id, "amount": json.Number("1250"), "currency": "BRL", "status": "AUTHORIZED"}) {
 		t.Fatal("authorization envelope or body mismatch")
-	}
-}
-
-func TestPayments(t *testing.T) {
-	authorized := map[stack]string{}
-	for _, tc := range []struct {
-		name   string
-		target stack
-		amount int
-		status string
-		want   int
-	}{
-		{"authorization", first, 1250, "AUTHORIZED", 1},
-		{"replay", first, 1250, "AUTHORIZED", 0},
-		{"decline", first, 9999, "DECLINED", 0},
-		{"invalid", first, 0, "", 0},
-		{"no_binding", second, 1250, "AUTHORIZED", 0},
-		{"unroutable_replay", second, 1250, "AUTHORIZED", 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			events := subscribe(t, tc.target.channel(t, "reference"), queue)
-			deadline := time.Now().Add(2 * time.Second)
-			trace := fmt.Sprintf("auth-%d", tc.amount)
-			previous := authorized[tc.target]
-			if tc.amount == 1250 && previous != "" {
-				trace = "replay"
-			}
-			id := create(t, tc.target, tc.amount, tc.status, trace)
-			if tc.amount == 1250 {
-				if previous != "" && previous != id {
-					t.Fatal("replay changed payment")
-				}
-				authorized[tc.target] = id
-			}
-			if !time.Now().Before(deadline) {
-				t.Fatal("action overran observation window")
-			}
-			timer := time.NewTimer(time.Until(deadline))
-			defer timer.Stop()
-			count := 0
-			for {
-				select {
-				case d, ok := <-events:
-					if !ok {
-						t.Fatal("subscriber disconnected")
-					}
-					count++
-					if count > tc.want {
-						t.Fatal("unexpected authorization event")
-					}
-					verifyDelivery(t, d, id, trace)
-				case <-timer.C:
-					if count != tc.want {
-						t.Fatal("missing authorization event")
-					}
-					return
-				}
-			}
-		})
 	}
 }
