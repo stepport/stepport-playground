@@ -19,7 +19,12 @@ independentes e confirma que as entregas ficam isoladas mesmo com publicações
 na mesma rota nos dois projetos. Também verifica operações negadas. O broker
 deve aceitar conexões e informar os [vínculos configurados](rabbitmq.md#profile)
 antes da inicialização do serviço. Os dois históricos do WireMock precisam
-estar vazios antes da primeira ação. O script os lê sem apagar os registros.
+estar vazios antes da primeira ação. Antes de enviar pagamentos, o script
+registra e chama a rota exclusiva `GET /rabbitmq-ready` no mock de cliente.
+Essa chamada verifica o roteamento de requisições comuns com prazo próprio.
+O histórico completo deve incluir exatamente essa chamada seguida pelas
+consultas esperadas ao cliente. O script nunca apaga o histórico nem tenta
+novamente um pagamento que falhou.
 
 O [assinante](../../rabbitmq/replay_test.go) aguarda o registro em
 `payment.reference` antes de cada caso. Cada caso usa uma chave nova e conta

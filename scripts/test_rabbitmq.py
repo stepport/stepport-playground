@@ -53,6 +53,17 @@ class RabbitMQFixtureTest(unittest.TestCase):
         self.assertEqual([(r.get_method(), r.selector) for r in requests],
                          [("GET", "/__admin/requests")] * 2)
 
+    @patch("rabbitmq.checked_open")
+    def test_readiness_probe_is_separate_from_payment_calls(self, checked_open):
+        checked_open.side_effect = [io.BytesIO(), io.BytesIO()]
+        rabbitmq.check_customer_route("http://customer")
+        create, probe = (call.args[1] for call in checked_open.call_args_list)
+        self.assertEqual((create.get_method(), create.selector), ("POST", "/__admin/mappings"))
+        self.assertEqual(json.loads(create.data), {"request": {"method": "GET", "url": "/rabbitmq-ready"},
+                                                  "response": {"status": 204}})
+        self.assertEqual((probe.get_method(), probe.selector), ("GET", "/rabbitmq-ready"))
+        self.assertEqual(probe.get_header("X-correlation-id"), "fixture-ready")
+
     def test_bindings_follow_versioned_examples(self):
         root = Path(__file__).resolve().parents[1]
         contract = json.loads((root / "contracts/rabbitmq-examples.json").read_text(encoding="utf-8"))
@@ -74,7 +85,9 @@ class PaymentEvidenceTest(unittest.TestCase):
         self.report = {}
         self.logs = ""
         self.payments = []
-        self.history = {"customer": [], "bank": []}
+        probe = event("ready", "GET", "/rabbitmq-ready", 204)
+        probe["request"]["headers"]["X-Correlation-ID"] = "fixture-ready"
+        self.history = {"customer": [probe], "bank": []}
         for name in ("original", "independent", "race", "decline", "lost", "shutdown"):
             trace = "right" if name == "race" else name
             self.report[name] = {"id": name, "trace": trace}
@@ -99,17 +112,17 @@ class PaymentEvidenceTest(unittest.TestCase):
 
     def test_compare_winning_trace_with_both_journals(self):
         self.verify()
-        for service in ("customer", "bank"):
-            headers = self.history[service][2]["request"]["headers"]
+        for service, index in (("customer", 3), ("bank", 2)):
+            headers = self.history[service][index]["request"]["headers"]
             headers["X-Correlation-ID"] = "left"
-            with self.assertRaisesRegex(ValueError, service + " call 3: unexpected correlation"):
+            with self.assertRaisesRegex(ValueError, f"{service} call {index + 1}: unexpected correlation"):
                 self.verify()
             headers["X-Correlation-ID"] = "right"
 
     def test_extra_calls_and_publication_fail_independently(self):
         for service, events in self.history.items():
             events.append(dict(events[0], id="replay"))
-            with self.assertRaisesRegex(ValueError, service + " received 7 calls"):
+            with self.assertRaisesRegex(ValueError, service + f" received {len(events)} calls"):
                 self.verify()
             events.pop()
         self.logs += self.logs.splitlines()[0]

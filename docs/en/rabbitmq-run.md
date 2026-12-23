@@ -18,7 +18,11 @@ projects and verifies that publishing on the same route in each project
 produces isolated deliveries. It also checks denied operations. The broker
 must accept connections and report the [configured bindings](rabbitmq.md#profile)
 before the service starts. Both WireMock journals must be empty before
-the first action. The runner reads the journals without resetting them.
+the first action. Before submitting payments, the runner registers and
+calls a dedicated `GET /rabbitmq-ready` stub on the customer mock. This
+checks regular request routing under a separate deadline. The complete
+journal must include exactly this probe followed by the expected customer
+lookups. The runner never resets the journal or retries a payment.
 
 The [subscriber](../../rabbitmq/replay_test.go) waits for registration on
 `payment.reference` before each case. Each case uses a fresh key and counts

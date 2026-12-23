@@ -65,6 +65,23 @@ def startup_controls():
                 failure=r"not healthy after|timed out|timeout|deadline exceeded")
 
 
+PROBE = Call("GET", "/rabbitmq-ready", 204, "fixture-ready")
+
+
+def check_customer_route(url):
+    # The admin API can be healthy before Jetty has served its first stub.
+    # Exercise that path before the service's 500 ms customer timeout applies.
+    mapping = {"request": {"method": PROBE.method, "url": PROBE.path},
+               "response": {"status": PROBE.status}}
+    create = Request(url + "/__admin/mappings", data=json.dumps(mapping).encode(),
+                     headers={"Content-Type": "application/json"})
+    with checked_open(smoke_opener(), create, 201, "Install readiness mapping"):
+        pass
+    probe = Request(url + PROBE.path, headers={"X-Correlation-ID": PROBE.trace})
+    with checked_open(smoke_opener(), probe, PROBE.status, "Check customer routing"):
+        pass
+
+
 def start(compose, env, prefix):
     compose("up", "--build", "--wait", "--wait-timeout", "120", timeout=420)
 
@@ -81,6 +98,7 @@ def start(compose, env, prefix):
         request = Request(urls[service] + "/__admin/requests")
         with checked_open(smoke_opener(), request, 200, "Check empty journal") as response:
             check_history(service, json.load(response, object_pairs_hook=unique_fields), [])
+    check_customer_route(urls["customer"])
     inputs = {prefix + "HTTP": urls["playground"], prefix + "TOKEN": env["PLAYGROUND_TOKEN"],
               prefix + "BROKER": address("rabbitmq", "5672"),
               prefix + "VHOST": "run-" + env["PLAYGROUND_RABBITMQ_RUN_ID"]}
@@ -101,7 +119,7 @@ def verify_publication(compose, env, urls, outcome, report):
     # Include the two isolated binaries in WireMock totals. They have their
     # own in-memory stores and logs. Never filter either journal by trace.
     cases = ["original", "independent", "race", "decline", "lost", "shutdown"] if outcome == "confirmed" else ["unroutable"]
-    customers, banks = [], []
+    customers, banks = [PROBE], []
     for name in cases:
         amount = 9999 if name == "decline" else 1250
         trace = report[name]["trace"]
