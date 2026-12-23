@@ -8,6 +8,7 @@ import re
 import secrets
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 from urllib.request import Request
 
 from smoke import CUSTOMER, Call, check_history, checked_open, smoke_opener, unique_fields
@@ -53,6 +54,22 @@ def project(reference="on"):
         compose("down", "--volumes", "--rmi", "local", timeout=90)
 
 
+def wait_for_broker(compose, seconds):
+    # Some Compose versions report success when --wait-timeout expires.
+    # Require a running container and observe its health independently.
+    deadline = time.monotonic() + seconds
+    while True:
+        state = compose("ps", "--format", "{{.State}} {{.Health}}", "rabbitmq", timeout=5).strip()
+        if state == "running healthy":
+            return
+        if state not in ("running starting", "running unhealthy"):
+            raise RuntimeError("Expected one running broker with a health check")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Broker did not become ready")
+        time.sleep(min(remaining, 0.2))
+
+
 def startup_controls():
     with project() as (compose, env):
         compose("build", "rabbitmq", timeout=300)
@@ -60,9 +77,13 @@ def startup_controls():
                 overrides={"PLAYGROUND_RABBITMQ_APP_PASSWORD": env["PLAYGROUND_RABBITMQ_OBSERVER_PASSWORD"]},
                 failure="Invalid RabbitMQ fixture configuration")
         # Force a readiness timeout even when the broker starts very quickly.
-        compose("up", "--wait", "--wait-timeout", "1", "rabbitmq",
-                stdin='services: {rabbitmq: {healthcheck: {test: ["CMD", "false"]}}}',
-                failure=r"not healthy after|timed out|timeout|deadline exceeded")
+        compose("up", "--detach", "rabbitmq",
+                stdin='services: {rabbitmq: {healthcheck: {test: ["CMD", "false"]}}}')
+        try:
+            wait_for_broker(compose, 1)
+        except TimeoutError:
+            return
+        raise RuntimeError("Broker with a failing health check reported ready")
 
 
 PROBE = Call("GET", "/rabbitmq-ready", 204, "fixture-ready")
@@ -84,6 +105,7 @@ def check_customer_route(url):
 
 def start(compose, env, prefix):
     compose("up", "--build", "--wait", "--wait-timeout", "120", timeout=420)
+    wait_for_broker(compose, 5)
 
     def address(name, port):
         value = compose("port", name, port).strip()

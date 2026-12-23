@@ -42,9 +42,18 @@ class RabbitMQFixtureTest(unittest.TestCase):
             self.assertEqual(down[-4:], ["down", "--volumes", "--rmi", "local"])
             self.assertNotIn(env["PLAYGROUND_TOKEN"], " ".join(up))
 
+    def test_broker_deadline_requires_one_running_container(self):
+        for state in ("", "exited unhealthy", "running healthy\nrunning healthy"):
+            with self.assertRaisesRegex(RuntimeError, "one running broker"):
+                rabbitmq.wait_for_broker(Mock(return_value=state), 1)
+        for state in ("running starting", "running unhealthy"):
+            with self.assertRaises(TimeoutError):
+                rabbitmq.wait_for_broker(Mock(return_value=state), 0)
+        rabbitmq.wait_for_broker(Mock(return_value="running healthy"), 1)
+
     @patch("rabbitmq.checked_open")
     def test_start_requires_two_clean_journals(self, checked_open):
-        compose = Mock(return_value="127.0.0.1:12345")
+        compose = Mock(side_effect=["", "running healthy", *(["127.0.0.1:12345"] * 3)])
         checked_open.side_effect = [io.BytesIO(json.dumps(journal()).encode()),
                                     io.BytesIO(json.dumps(journal({"id": "stale"})).encode())]
         with self.assertRaisesRegex(ValueError, "bank received 1 calls, expected 0"):
