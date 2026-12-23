@@ -5,7 +5,9 @@ Na raiz do repositório, use Go 1.26, Python 3.12 e Docker Compose v2
 com `--wait`. O [script](../../scripts/rabbitmq.py) compila o serviço local
 e monta a imagem do [broker](../../rabbitmq/Dockerfile) sem publicar imagens.
 O [cliente AMQP](../../rabbitmq/profile_test.go) usa apenas protocolos públicos.
-Você dispensa a instalação do StepPort e o uso de um broker externo.
+Use um sistema com suporte a SIGTERM e um compilador C para o detector de
+condições de corrida do Go. Não é preciso instalar o StepPort nem usar um
+broker externo.
 
 ```sh
 python3 -B scripts/rabbitmq.py
@@ -16,16 +18,57 @@ prazo de prontidão. Ele desfaz a inicialização parcial, inicia dois projetos
 independentes e confirma que as entregas ficam isoladas mesmo com publicações
 na mesma rota nos dois projetos. Também verifica operações negadas. O broker
 deve aceitar conexões e informar os [vínculos configurados](rabbitmq.md#profile)
-antes da inicialização do serviço.
+antes da inicialização do serviço. Os dois históricos do WireMock precisam
+estar vazios antes da primeira ação. O script os lê sem apagar os registros.
 
-O cliente assina a fila antes de cada requisição HTTP. Ele verifica uma
-autorização de 1250 centavos, uma recusa de 9999 centavos, um valor zero
-inválido e a repetição conforme o [contrato de eventos](rabbitmq.md#authorization).
-Cada observação dura dois segundos. O script confere os dois históricos HTTP e
-o resultado de uma única publicação no log do serviço. No outro projeto, ele
-repete a autorização e a requisição com a mesma chave sem um vínculo
-correspondente. Mesmo com o leitor ativo, a fila sem vínculo não recebe
-mensagens e o broker devolve a publicação obrigatória.
+O [assinante](../../rabbitmq/replay_test.go) aguarda o registro em
+`payment.reference` antes de cada caso. Cada caso usa uma chave nova e conta
+todas as entregas na rota em **[0, 2000 ms)**, medidos no assinante com um
+relógio monotônico. As ações HTTP precisam terminar dentro desse intervalo.
+O assinante continua ativo durante essas ações e verifica o canal novamente
+ao final. Desconexão, cancelamento, mais de oito entregas ou prazo excedido
+invalidam a evidência. Em um controle separado, um publicador de teste envia
+cópias atrasadas com metadados repetidos e alterados. Entregas observadas
+depois do intervalo não confirmam nem refutam a contagem dentro dele.
+
+<a id="replay"></a>
+## Compare a repetição com evidências independentes
+
+Confira os [campos HTTP e do evento](rabbitmq.md#authorization) de cada caso.
+A primeira autorização, a repetição com outra correlação e a tentativa com
+valor conflitante compartilham uma chave e um intervalo. As duas primeiras
+respostas mantêm o ID e o Location originais. Cada resposta devolve sua
+própria correlação, inclusive a 409. Espere uma consulta ao cliente, uma
+autorização no banco e uma entrega com a correlação original. Uma segunda
+chave deve gerar outro pagamento e outro evento. Para duas requisições
+simultâneas, aceite qualquer vencedora e compare a correlação do evento com
+a da única chamada correspondente em cada histórico do WireMock. O script
+verifica os históricos completos, os IDs dos pagamentos e os registros de
+publicação, inclusive nos casos separados de recusa e entrada inválida.
+
+<a id="controls"></a>
+## Interrompa uma confirmação pendente
+
+Cada linha começa com uma nova chave e um assinante independente. Espere uma
+consulta ao cliente, uma chamada ao banco e uma tentativa de publicação por
+linha. Cada repetição usa uma nova correlação e deve devolver o status 201,
+o ID e o Location originais.
+
+| Controle | HTTP | Resultado no log | Entregas |
+|---|---|---|---|
+| Sem vínculo no segundo projeto | 201 e repetição | `unroutable` | 0 |
+| Desconexão antes de encaminhar a confirmação | 201 e repetição | `unknown` | 1 |
+| Envio de SIGTERM com a confirmação retida | 201 e encerramento normal | `unknown` | 1 |
+
+Apenas os dois últimos casos executam um build local temporário do serviço
+com o broker e os mocks do primeiro projeto. Um [proxy de teste](../../rabbitmq/failure_test.go)
+aguarda o `basic.ack` do broker na conexão do publicador. Ele fecha essa
+conexão ou retém o quadro durante o encerramento até o publicador fechar o
+socket. O assinante se conecta diretamente. Em geral, a perda da confirmação
+não determina a quantidade de entregas. Esses controles descartam a
+confirmação depois do roteamento de propósito. Como o encerramento elimina
+as chaves em memória, o caso de desconexão verifica a repetição antes de
+encerrar o serviço. A CI executa o comando duas vezes em projetos novos.
 
 <a id="manual"></a>
 ## Inicie uma pilha temporária

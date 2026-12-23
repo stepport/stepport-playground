@@ -106,4 +106,7 @@ jobs:
           cache: false
       - run: test -z "$(gofmt -l rabbitmq)"
       - run: go vet -tags=rabbitmq ./rabbitmq
+      - run: python3 -B -m unittest discover -s scripts -p 'test_rabbitmq*.py'
       - run: python3 -B scripts/rabbitmq.py
+      - name: Repeat in fresh projects
+        run: python3 -B scripts/rabbitmq.py

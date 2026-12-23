@@ -5,7 +5,8 @@ From the repository root, use Go 1.26, Python 3.12 and Docker Compose v2
 with `--wait`. The [runner](../../scripts/rabbitmq.py) builds the local service
 and [broker](../../rabbitmq/Dockerfile) without publishing an image. The
 [AMQP client](../../rabbitmq/profile_test.go) uses only public protocols.
-No StepPort installation or external broker is required.
+Run on a system with SIGTERM support and a C compiler for Go's race
+detector. No StepPort installation or external broker is required.
 
 ```sh
 python3 -B scripts/rabbitmq.py
@@ -16,15 +17,54 @@ timeout. It cleans up the partial start, then launches two independent
 projects and verifies that publishing on the same route in each project
 produces isolated deliveries. It also checks denied operations. The broker
 must accept connections and report the [configured bindings](rabbitmq.md#profile)
-before the service starts.
+before the service starts. Both WireMock journals must be empty before
+the first action. The runner reads the journals without resetting them.
 
-The client subscribes before each HTTP request. It checks a 1250-cent
-authorization, a 9999-cent decline, an invalid zero amount and replay
-against the [event contract](rabbitmq.md#authorization). Each observation
-lasts two seconds. The runner checks both HTTP journals and the single
-publication outcome in the service log. It repeats authorization and replay
-without a matching binding in the other project. Even with an active reader,
-the unbound queue receives nothing and the mandatory publish is returned.
+The [subscriber](../../rabbitmq/replay_test.go) waits for registration on
+`payment.reference` before each case. Each case uses a fresh key and counts
+every delivery on the route in **[0, 2000 ms)**, measured at the subscriber
+with a monotonic clock. HTTP actions must finish inside the window. The
+subscriber runs during those actions and checks the channel again at the end.
+Disconnection, cancellation, more than eight deliveries or a deadline overrun
+invalidates the evidence. A test publisher sends delayed copies with repeated
+and changed metadata in a separate control. Deliveries observed later cannot
+establish or disprove a count inside this interval.
+
+<a id="replay"></a>
+## Compare replay with independent evidence
+
+Check the [HTTP and event fields](rabbitmq.md#authorization) for each case.
+The first authorization, replay under another trace and conflicting amount
+share one key and one window. The first two responses keep the original
+ID and Location. Each response echoes its own trace, including the 409.
+Expect one customer lookup, one bank authorization and one delivery with
+the original trace. A second key must produce a different payment and event.
+For two simultaneous submissions, accept either winner and compare the
+event trace with the sole corresponding call in each WireMock journal.
+The runner verifies the complete journals, payment IDs and publication logs,
+including the separate decline and invalid input cases.
+
+<a id="controls"></a>
+## Interrupt a pending confirmation
+
+Each row starts with a new key and an independent subscriber. Expect one
+lookup, one bank call and one publish attempt per row. Each replay uses a new
+trace and must return the original 201, ID and Location.
+
+| Control | HTTP | Log outcome | Deliveries |
+|---|---|---|---|
+| No binding in the second project | 201 and replay | `unroutable` | 0 |
+| Disconnect before forwarding the confirm | 201 and replay | `unknown` | 1 |
+| Send SIGTERM while withholding the confirm | 201 and clean exit | `unknown` | 1 |
+
+Only the last two cases run a temporary local build of the service against
+the first project's broker and mocks. A [test proxy](../../rabbitmq/failure_test.go)
+waits for the broker's `basic.ack` on the publisher connection. It closes
+that connection or holds the frame through shutdown until the publisher
+closes its socket. The subscriber connects directly. A lost confirm in
+general gives no delivery count. These controls deliberately lose it after
+routing. Shutdown discards the in-memory keys, so replay is checked before
+shutdown in the disconnect case. CI runs the command twice in fresh projects.
 
 <a id="manual"></a>
 ## Start a temporary stack
