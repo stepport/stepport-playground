@@ -33,6 +33,7 @@ func configureTest(t *testing.T) {
 	t.Setenv("PLAYGROUND_TOKEN", "test")
 	t.Setenv("PLAYGROUND_POSTGRES_URL", "")
 	t.Setenv("PLAYGROUND_RABBITMQ_URL", "")
+	t.Setenv("PLAYGROUND_RABBITMQ_TEST_TOKEN", "")
 	t.Setenv("PLAYGROUND_REDIS_ADDR", "")
 	t.Setenv("PLAYGROUND_REDIS_RUN_ID", "")
 	t.Setenv("PLAYGROUND_REDIS_WRITER_PASSWORD", "")
@@ -204,5 +205,28 @@ func TestServe(t *testing.T) {
 	cancel()
 	if err := serve(stopped, &http.Server{Addr: "127.0.0.1:0"}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRefundWorkerConfiguration(t *testing.T) {
+	configureTest(t)
+	const name = "PLAYGROUND_RABBITMQ_TEST_TOKEN"
+	password, token := strings.Repeat("ab", 32), strings.Repeat("12", 32)
+	valid := "amqp://app:" + password + "@rabbitmq:5672/run-" + strings.Repeat("a", 32)
+	for _, tc := range []struct{ broker, api, worker string }{
+		{"", "api", token}, {valid, "api", "invalid-secret"}, {valid, "api", strings.Repeat("A", 64)},
+		{valid, token, token}, {valid, "api", password},
+	} {
+		t.Setenv("PLAYGROUND_RABBITMQ_URL", tc.broker)
+		t.Setenv("PLAYGROUND_TOKEN", tc.api)
+		t.Setenv(name, tc.worker)
+		handler, err := newHandler()
+		if err == nil {
+			handler.Close()
+			t.Fatal("test controls require a separate token and broker")
+		}
+		if !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), tc.worker) {
+			t.Fatal("expected sanitized worker configuration error")
+		}
 	}
 }

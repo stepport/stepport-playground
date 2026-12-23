@@ -9,7 +9,7 @@ BEGIN {
     id = ENVIRON["PLAYGROUND_RABBITMQ_RUN_ID"]
     ref = ENVIRON["PLAYGROUND_RABBITMQ_REFERENCE"]
     if (length(id) != 32 || id ~ /[^0-9a-f]/ || (ref != "on" && ref != "off")) fail()
-    split("APP COMMAND PROVISIONER OBSERVER REFERENCE", roles, " ")
+    split("APP COMMAND DEAD PROVISIONER OBSERVER REFERENCE", roles, " ")
     for (i in roles) {
         role = roles[i]
         password = ENVIRON["PLAYGROUND_RABBITMQ_" role "_PASSWORD"]

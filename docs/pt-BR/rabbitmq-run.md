@@ -75,6 +75,34 @@ confirmação depois do roteamento de propósito. Como o encerramento elimina
 as chaves em memória, o caso de desconexão verifica a repetição antes de
 encerrar o serviço. A CI executa o comando duas vezes em projetos novos.
 
+<a id="commands"></a>
+## Verifique o consumidor de comandos e a fila real de rejeitadas
+
+O [publicador independente](../../rabbitmq/commands_test.go) usa os
+pagamentos HTTP verificados nos testes anteriores, inclusive aquele cujo
+evento de autorização ficou sem rota. Cada ação envia uma vez. Um leitor
+separado assina diretamente `payment.refunds.dead` antes de cada envio
+e conta todas as entregas durante o mesmo intervalo de dois segundos dos
+testes de eventos. Compare a [matriz de falhas](rabbitmq.md#failure), os
+registros de tentativas e o estado do pagamento. Um estorno via HTTP após
+o primeiro comando bem-sucedido deve retornar 409. A credencial de pagamento
+não pode ler evidências nem programar falhas. Outro projeto não deve
+apresentar a mesma evidência.
+
+Após uma entrada malformada, uma versão incompatível e o esgotamento das
+tentativas, um novo comando para o pagamento inalterado tem sucesso.
+Confira novamente os dois históricos completos dos mocks. O script
+interrompe o serviço com SIGTERM e exige encerramento normal em até seis
+segundos. Antes de remover o projeto, consulta o broker para confirmar que
+as duas filas de estorno estão vazias e sem consumidores.
+
+Uma resposta 503 da rota de saúde indica que o consumidor está indisponível.
+Reserve cinco segundos para cada etapa de conexão, registro e confirmação
+ou rejeição. Apenas a falha deliberada após o efeito reabre um canal.
+Inicie um projeto novo depois de uma desconexão inesperada. O encerramento
+fecha o socket do consumidor, devolve ao broker as entregas pendentes e
+aguarda até dois segundos pela saída do consumidor.
+
 <a id="manual"></a>
 ## Inicie uma pilha temporária
 
@@ -89,10 +117,11 @@ e imagens locais de build são removidos.
 (
   set -eu
   export PLAYGROUND_RABBITMQ_RUN_ID="$(openssl rand -hex 16)"
-  for role in APP PROVISIONER REFERENCE OBSERVER COMMAND; do
+  for role in APP PROVISIONER REFERENCE OBSERVER COMMAND DEAD; do
     export "PLAYGROUND_RABBITMQ_${role}_PASSWORD=$(openssl rand -hex 32)"
   done
   export PLAYGROUND_RABBITMQ_REFERENCE=on
+  export PLAYGROUND_RABBITMQ_TEST_TOKEN="$(openssl rand -hex 32)"
   export PLAYGROUND_TOKEN="$(openssl rand -hex 32)"
   export PLAYGROUND_PORT=0 CUSTOMER_PORT=0 BANK_PORT=0 RABBITMQ_PORT=0
   export COMPOSE_PROJECT_NAME="rabbit-$PLAYGROUND_RABBITMQ_RUN_ID"
@@ -118,19 +147,23 @@ vínculo de eventos. Nunca adicione outro vínculo correspondente nesse teste.
 O broker importa as [definições](../../rabbitmq/definitions.json) na inicialização.
 Cada usuário obtém sua senha de `PLAYGROUND_RABBITMQ_<ROLE>_PASSWORD` com o
 nome da função em maiúsculas. O serviço recebe apenas a credencial da aplicação
-por meio de `PLAYGROUND_RABBITMQ_URL`.
+por meio de `PLAYGROUND_RABBITMQ_URL`. O token separado
+`PLAYGROUND_RABBITMQ_TEST_TOKEN` habilita o consumidor e protege os
+[controles de teste](rabbitmq.md#evidence). Use um valor diferente de
+`PLAYGROUND_TOKEN` e de todas as senhas do broker.
 
 | Função | Escopo nesta execução |
 |---|---|
 | `provisioner` | Gerencia recursos com o prefixo `payment.` neste virtual host |
-| `app` | Publica em `payment.events`, com acesso de leitura reservado para `payment.refunds` |
-| `reference` | Lê somente `payment.reference` |
-| `observer` | Cria filas exclusivas com nomes gerados pelo servidor, vincula essas filas a `payment.events` e lê suas mensagens |
+| `app` | Publica em `payment.events` e consome `payment.refunds` |
+| `reference` | Lê `payment.reference` e `payment.command.reference` para a rota independente `stock.reserve.v1` |
+| `observer` | Cria filas exclusivas com nomes gerados pelo servidor, vincula essas filas a `payment.events` ou `payment.dead` e lê suas mensagens |
 | `command` | Publica somente em `payment.commands` |
+| `dead` | Lê somente `payment.refunds.dead` |
 
 Use o assinante independente de referência para comprovar o roteamento sem um
-vínculo de teste. Nunca vincule observadores aos comandos. As rotas de comandos e
-rejeições estão provisionadas para o [futuro consumidor](rabbitmq.md#refund).
+vínculo de teste. Nunca vincule observadores aos comandos. Mantenha o leitor
+de rejeitadas separado dos consumidores da aplicação e dos observadores.
 O broker limita cada mensagem a 1 MiB. Seus dados, cookie e definições geradas
 ficam em armazenamento temporário na memória. Use AMQP sem criptografia apenas
 em uma máquina local confiável, use dados descartáveis e nunca compartilhe

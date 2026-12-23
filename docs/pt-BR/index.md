@@ -14,8 +14,9 @@ Execute as [verificações independentes](persistence.md#baseline) separadamente
 O serviço não depende do StepPort.
 
 Execute o [perfil isolado do RabbitMQ](rabbitmq-run.md#overview) para
-[eventos de autorização](rabbitmq.md#authorization) e revise a proposta de
-[comandos de estorno](rabbitmq.md#refund).
+[eventos de autorização](rabbitmq.md#authorization) e
+[comandos de estorno](rabbitmq.md#refund), incluindo
+[reentrega e rejeição](rabbitmq.md#failure).
 As [verificações HTTP atuais](rabbitmq.md#baseline) dispensam o broker.
 
 Experimente [eventos em tempo real, exportações, recibos binários e anexos](streams.md#overview).

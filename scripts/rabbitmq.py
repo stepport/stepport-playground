@@ -14,12 +14,13 @@ from urllib.request import Request
 from smoke import CUSTOMER, Call, check_history, checked_open, smoke_opener, unique_fields
 
 
-ROLES = ("APP", "PROVISIONER", "OBSERVER", "COMMAND", "REFERENCE")
+ROLES = ("APP", "PROVISIONER", "OBSERVER", "COMMAND", "REFERENCE", "DEAD")
 
 
 def environment(reference):
     env = dict(os.environ, PLAYGROUND_PORT="0", CUSTOMER_PORT="0", BANK_PORT="0",
                RABBITMQ_PORT="0", PLAYGROUND_TOKEN=secrets.token_hex(32), BANK_TIMEOUT="2s",
+               PLAYGROUND_RABBITMQ_TEST_TOKEN=secrets.token_hex(32),
                PLAYGROUND_RABBITMQ_REFERENCE=reference, PLAYGROUND_RABBITMQ_RUN_ID=secrets.token_hex(16))
     for role in ROLES:
         env[f"PLAYGROUND_RABBITMQ_{role}_PASSWORD"] = secrets.token_hex(32)
@@ -122,6 +123,7 @@ def start(compose, env, prefix):
             check_history(service, json.load(response, object_pairs_hook=unique_fields), [])
     check_customer_route(urls["customer"])
     inputs = {prefix + "HTTP": urls["playground"], prefix + "TOKEN": env["PLAYGROUND_TOKEN"],
+              prefix + "TEST_TOKEN": env["PLAYGROUND_RABBITMQ_TEST_TOKEN"],
               prefix + "BROKER": address("rabbitmq", "5672"),
               prefix + "VHOST": "run-" + env["PLAYGROUND_RABBITMQ_RUN_ID"]}
     for role in ROLES:
@@ -154,18 +156,19 @@ def verify_publication(compose, env, urls, outcome, report):
     check_history("bank", read("bank", "/__admin/requests"), banks)
 
     payments = read("playground", "/payments")
-    expected = {report[name]["id"]: "DECLINED" if name == "decline" else "AUTHORIZED"
+    expected = {report[name]["id"]: "DECLINED" if name == "decline" else "REFUNDED"
                 for name in cases if name not in ("lost", "shutdown")}
     if len(payments) != len(expected) or {p["id"]: p["status"] for p in payments} != expected:
         raise ValueError("Unexpected recorded decisions")
 
     logs = compose("logs", "--no-color", "playground")
-    private = [env["PLAYGROUND_TOKEN"], "amqp://", "run-" + env["PLAYGROUND_RABBITMQ_RUN_ID"]]
+    private = [env["PLAYGROUND_TOKEN"], env["PLAYGROUND_RABBITMQ_TEST_TOKEN"], "amqp://",
+               "private-refund-trace", "private-broken-body", "paymentId", "run-" + env["PLAYGROUND_RABBITMQ_RUN_ID"]]
     private.extend(env[f"PLAYGROUND_RABBITMQ_{role}_PASSWORD"] for role in ROLES)
     if any(value in logs for value in private):
         raise ValueError("Private fixture data logged")
     records = [f"rabbitmq authorization payment_id={payment} outcome={outcome}"
-               for payment, status in expected.items() if status == "AUTHORIZED"]
+               for payment, status in expected.items() if status == "REFUNDED"]
     if logs.count("rabbitmq authorization") != len(records) or any(record not in logs for record in records):
         raise ValueError(f"Expected one {outcome} attempt per new authorization")
 
@@ -187,6 +190,23 @@ def verify_stacks(primary, left, right):
     return report
 
 
+def stop_worker(compose, env):
+    # Check the actual queues after SIGTERM while the broker is still up.
+    # A delivery left unacknowledged on disconnect would return to the queue.
+    compose("stop", "--timeout", "6", "playground", timeout=12)
+    state = compose("ps", "--all", "--format", "{{.State}} {{.ExitCode}}", "playground")
+    if state.strip() != "exited 0":
+        raise RuntimeError("Refund worker did not exit cleanly")
+    output = compose("exec", "-T", "rabbitmq", "rabbitmqctl", "--quiet", "list_queues",
+                     "-p", "run-" + env["PLAYGROUND_RABBITMQ_RUN_ID"], "--formatter=json",
+                     "name", "consumers", "messages", timeout=15)
+    counts = {row["name"]: (row["consumers"], row["messages"])
+              for row in json.loads(output, object_pairs_hook=unique_fields)}
+    for queue in ("payment.refunds", "payment.refunds.dead"):
+        if counts.get(queue) != (0, 0):
+            raise RuntimeError("Expected drained refund queues without consumers")
+
+
 def run():
     startup_controls()
     with project() as (a, first), project("off") as (b, second):
@@ -195,7 +215,10 @@ def run():
         report = verify_stacks(primary, left, right)
         verify_publication(a, first, primary, "confirmed", report)
         verify_publication(b, second, isolated, "unroutable", report)
-    print("Verified RabbitMQ isolation, replay, competing requests, mandatory returns, lost confirms and shutdown.")
+        stop_worker(a, first)
+        stop_worker(b, second)
+    print("Verified RabbitMQ isolation, replay, mandatory returns, lost confirms, refunds, "
+          "redelivery, dead-letter routing, recovery and shutdown.")
 
 
 if __name__ == "__main__":

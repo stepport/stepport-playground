@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "status": "proposed",
+  "status": "implemented",
   "protocol": "AMQP 0-9-1",
   "creation": {
     "requestHeaders": { "X-Correlation-ID": "auth-01" },
@@ -89,5 +89,23 @@
     "body": {
       "paymentId": "a5b9c6f0-1dd6-4eb7-98a2-535d6680301d"
     }
+  },
+  "redelivery": {
+    "commandId": "24c1d230-5181-4cca-89b1-612dc26b6e5f",
+    "effects": 1,
+    "attempts": [
+      {
+        "sequence": 1,
+        "redelivered": false,
+        "result": "APPLIED",
+        "paymentId": "a5b9c6f0-1dd6-4eb7-98a2-535d6680301d"
+      },
+      {
+        "sequence": 2,
+        "redelivered": true,
+        "result": "DUPLICATE",
+        "paymentId": "a5b9c6f0-1dd6-4eb7-98a2-535d6680301d"
+      }
+    ]
   }
 }
