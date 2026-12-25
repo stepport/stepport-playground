@@ -130,7 +130,11 @@ func TestPayments(t *testing.T) {
 			key := s.env("VHOST") + "-" + name
 			var verifyLoss func(string)
 			if name == "lost" || name == "shutdown" {
-				base, verifyLoss = withLostConfirm(t, name == "shutdown")
+				mode := disconnectPublisher
+				if name == "shutdown" {
+					mode = stopPublisher
+				}
+				base, verifyLoss = withInterruption(t, mode)
 			}
 			send := func(amount int, status, trace string) string {
 				t.Helper()

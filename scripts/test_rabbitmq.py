@@ -3,6 +3,7 @@
 import io
 import json
 from pathlib import Path
+import signal
 import subprocess
 import unittest
 from unittest.mock import Mock, patch
@@ -35,12 +36,17 @@ class RabbitMQFixtureTest(unittest.TestCase):
         for failure in (subprocess.TimeoutExpired(["docker"], 1, stderr="private"),
                         subprocess.CompletedProcess(["docker"], 1, "", "private")):
             run.reset_mock()
-            run.side_effect = [failure, subprocess.CompletedProcess(["docker"], 0, "", "")]
+            clean = subprocess.CompletedProcess(["docker"], 0, "", "")
+            run.side_effect = [failure, clean, clean, clean, clean]
             with self.assertRaises(RuntimeError) as caught:
                 with rabbitmq.project() as (compose, env):
                     compose("up", "--wait")
             self.assertNotIn("private", str(caught.exception))
-            up, down = (c.args[0] for c in run.call_args_list)
+            up, down, *checks = (c.args[0] for c in run.call_args_list)
+            self.assertEqual([cmd[1] for cmd in checks], ["container", "network", "volume"])
+            self.assertIn("--all", checks[0])
+            for cmd in checks:
+                self.assertIn("label=com.docker.compose.project=" + up[3], cmd)
             self.assertEqual(up[:-2], down[:-4])
             self.assertRegex(up[3], r"^rabbit-[0-9a-f]{32}$")
             self.assertEqual(down[-4:], ["down", "--volumes", "--rmi", "local"])
@@ -78,18 +84,88 @@ class RabbitMQFixtureTest(unittest.TestCase):
         self.assertEqual(probe.get_header("X-correlation-id"), "fixture-ready")
 
     def test_stop_requires_a_clean_exit_and_drained_queues(self):
-        env = rabbitmq.environment("on")
         queues = [{"name": name, "consumers": 0, "messages": 0}
-                  for name in ("payment.refunds", "payment.refunds.dead")]
-        rabbitmq.stop_worker(Mock(side_effect=["", "exited 0", json.dumps(queues)]), env)
+                  for name in ("payment.reference", "payment.command.reference",
+                               "payment.refunds", "payment.refunds.dead")]
+        rabbitmq.stop_worker(Mock(side_effect=["", "exited 0", json.dumps(queues)]))
+        for incomplete in (queues[:-1], queues + [dict(name="amq.gen-extra", consumers=0, messages=0)]):
+            with self.assertRaisesRegex(RuntimeError, "orphan"):
+                rabbitmq.check_queues(Mock(return_value=json.dumps(incomplete)))
         with self.assertRaisesRegex(RuntimeError, "exit cleanly"):
-            rabbitmq.stop_worker(Mock(side_effect=["", "exited 137"]), env)
+            rabbitmq.stop_worker(Mock(side_effect=["", "exited 137"]))
         for row in queues:
             for field in ("messages", "consumers"):
                 row[field] = 1
-                with self.assertRaisesRegex(RuntimeError, "drained refund"):
-                    rabbitmq.stop_worker(Mock(side_effect=["", "exited 0", json.dumps(queues)]), env)
+                with self.assertRaisesRegex(RuntimeError, "drained queues"):
+                    rabbitmq.stop_worker(Mock(side_effect=["", "exited 0", json.dumps(queues)]))
                 row[field] = 0
+
+    @patch("rabbitmq.subprocess.run")
+    def test_cleanup_requires_no_project_resources(self, run):
+        clean = subprocess.CompletedProcess(["docker"], 0, "", "")
+        stale = subprocess.CompletedProcess(["docker"], 0, "private", "")
+        for index, name in enumerate(("container", "network", "volume")):
+            run.side_effect = [clean] * index + [stale]
+            with self.assertRaisesRegex(RuntimeError, name) as error:
+                rabbitmq.check_removed("scoped", {})
+            self.assertNotIn("private", str(error.exception))
+        run.side_effect = [subprocess.TimeoutExpired(["docker"], 1, stderr="private")]
+        with self.assertRaisesRegex(RuntimeError, "verification timed out"):
+            rabbitmq.check_removed("scoped", {})
+
+    @patch("rabbitmq.subprocess.run")
+    def test_sigterm_unwinds_partial_start_without_swallowing_real_cancellation(self, run):
+        success = subprocess.CompletedProcess(["docker"], 0, "", "")
+        denied = subprocess.CompletedProcess(["docker"], 1, "", "Invalid RabbitMQ fixture configuration")
+        original = signal.getsignal(signal.SIGTERM)
+        run.side_effect = [success, denied, success, success, success, success, success]
+        with patch("rabbitmq.wait_for_broker", side_effect=TimeoutError), patch("builtins.print"):
+            rabbitmq.startup_controls()
+        self.assertEqual(signal.getsignal(signal.SIGTERM), original)
+        self.assertIn("down", run.call_args_list[3].args[0])
+        run.side_effect = [KeyboardInterrupt, success, success, success, success]
+        with self.assertRaises(KeyboardInterrupt):
+            rabbitmq.startup_controls()
+        self.assertEqual(signal.getsignal(signal.SIGTERM), original)
+
+    @patch("rabbitmq.subprocess.Popen")
+    def test_reject_unsafe_and_incomplete_client_reports(self, popen):
+        process = popen.return_value.__enter__.return_value
+        process.returncode = 0
+        inputs = {"A_APP": "password", "B_TEST_TOKEN": "token", "B_VHOST": "private-host"}
+        passed = "--- PASS: TestPendingShutdown (0.01s)\n"
+        with patch("builtins.print") as display:
+            process.communicate.return_value = (passed + "unknown line\n", None)
+            rabbitmq.check_client("binary", inputs, pending=True)
+            display.assert_called_once_with(passed.strip())
+        for data in ("", passed * 2, passed + "--- PASS: unrelated (0.20s)\n"):
+            process.communicate.return_value = (data, None)
+            with self.assertRaisesRegex(RuntimeError, "AMQP checks failed"):
+                rabbitmq.check_client("binary", inputs, pending=True)
+        for secret in (*inputs.values(), "amqps://private", "amqp://private", "private-broken-body",
+                       "private-refund-trace", "paymentId"):
+            process.communicate.return_value = (passed + secret, None)
+            with self.assertRaisesRegex(ValueError, "Private fixture") as error:
+                rabbitmq.check_client("binary", inputs, pending=True)
+            self.assertNotIn(secret, str(error.exception))
+            with self.assertRaisesRegex(ValueError, "Private fixture"):
+                rabbitmq.read_report(Mock(read_text=Mock(return_value=secret)), inputs)
+
+    @patch("rabbitmq.os.killpg")
+    @patch("rabbitmq.subprocess.Popen")
+    def test_interrupted_client_terminates_only_its_group(self, popen, kill):
+        process = popen.return_value.__enter__.return_value
+        process.pid = 112233
+        process.communicate.side_effect = [KeyboardInterrupt, ("", None)]
+        with self.assertRaises(KeyboardInterrupt):
+            rabbitmq.check_client("binary", {})
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        kill.assert_called_once_with(112233, signal.SIGTERM)
+        timeout = subprocess.TimeoutExpired(["private"], 1)
+        process.communicate.side_effect = [timeout, timeout, ("", None)]
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            rabbitmq.check_client("binary", {})
+        kill.assert_called_with(112233, signal.SIGKILL)
 
     def test_bindings_follow_versioned_examples(self):
         root = Path(__file__).resolve().parents[1]

@@ -24,7 +24,7 @@ ROUTES = (
     "/health", "/payments", "/payments/{id}", "/payments/{id}/refund",
     "/payments/{id}/attachments", "/reports", "/reports/{id}", "/__admin/requests",
     "/test/receipt/{profile}", "/test/binary/{profile}", "/test/exports/{scope}",
-    "/test/progress/{scope}",
+    "/test/progress/{scope}", "/test/rabbitmq/commands/{id}", "/test/rabbitmq/commands/{id}/fault",
 )
 ERROR_BODY_LIMIT = 4096
 ERROR_CODES = {
@@ -528,6 +528,12 @@ def verify(urls, token):
     if send("Check health", "/health", 200) != {"status": "UP"}:
         raise ValueError("Unexpected health response")
 
+    # The default profile must expose neither the command evidence nor fault controls.
+    command = urls["playground"] + "/test/rabbitmq/commands/" + str(uuid.uuid4())
+    for method, url in (("GET", command), ("POST", command + "/fault")):
+        with checked_open(local, Request(url, method=method), 404, "Check absent broker control"):
+            pass
+
     check_receipts(local, urls["playground"], token)
     check_interruptions(local, urls["playground"], token)
     check_exports(local, urls["playground"], {"Authorization": "Bearer " + token,
@@ -583,10 +589,15 @@ def verify(urls, token):
     changed = send("Edit description", selected, 200, headers, {"description": "Order 714"}, method="PATCH")
     if changed.get("description") != "Order 714":
         raise ValueError("Description update failed")
-    if send("Refund payment", selected + "/refund", 200, headers, method="POST")["status"] != "REFUNDED":
-        raise ValueError("Refund failed")
-    if send("Repeat refund", selected + "/refund", 409, headers, method="POST")["code"] != "ALREADY_REFUNDED":
-        raise ValueError("A second refund must fail")
+    before = history("customer"), history("bank")
+    refunded = dict(changed, status="REFUNDED")
+    if send("Refund payment", selected + "/refund", 200, headers, method="POST") != refunded:
+        raise ValueError("Refund must change only the payment status")
+    repeat = send("Repeat refund", selected + "/refund", 409, headers, method="POST")
+    if repeat != {"code": "ALREADY_REFUNDED"} or send("Check refund", selected, 200, headers) != refunded:
+        raise ValueError("A second refund must fail without changing the payment")
+    if (history("customer"), history("bank")) != before:
+        raise ValueError("Refund replaced customer or bank events")
     send("Delete payment", selected, 204, headers, method="DELETE")
     if send("Check deleted payment", selected, 404, headers)["code"] != "PAYMENT_NOT_FOUND":
         raise ValueError("Removed payment is still available")

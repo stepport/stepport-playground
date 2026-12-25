@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -18,7 +19,9 @@ ROLES = ("APP", "PROVISIONER", "OBSERVER", "COMMAND", "REFERENCE", "DEAD")
 
 
 def environment(reference):
-    env = dict(os.environ, PLAYGROUND_PORT="0", CUSTOMER_PORT="0", BANK_PORT="0",
+    clean = {k: v for k, v in os.environ.items()
+             if not k.startswith(("COMPOSE_", "PLAYGROUND_", "RABBITMQ_", "AMQP_"))}
+    env = dict(clean, PLAYGROUND_PORT="0", CUSTOMER_PORT="0", BANK_PORT="0",
                RABBITMQ_PORT="0", PLAYGROUND_TOKEN=secrets.token_hex(32), BANK_TIMEOUT="2s",
                PLAYGROUND_RABBITMQ_TEST_TOKEN=secrets.token_hex(32),
                PLAYGROUND_RABBITMQ_REFERENCE=reference, PLAYGROUND_RABBITMQ_RUN_ID=secrets.token_hex(16))
@@ -53,6 +56,23 @@ def project(reference="on"):
         yield compose, env
     finally:
         compose("down", "--volumes", "--rmi", "local", timeout=90)
+        check_removed(project_id, env)
+
+
+def check_removed(project_id, env):
+    # Include stopped containers and named volumes. Never query by a loose
+    # prefix or prune other projects on a shared developer machine.
+    for resource in ("container", "network", "volume"):
+        args = ["docker", resource, "ls", "--quiet", "--filter",
+                "label=com.docker.compose.project=" + project_id]
+        if resource == "container":
+            args.append("--all")
+        try:
+            result = subprocess.run(args, env=env, capture_output=True, timeout=15)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("Project cleanup verification timed out") from None
+        if result.returncode or result.stdout.strip():
+            raise RuntimeError(f"Could not verify {resource} removal")
 
 
 def wait_for_broker(compose, seconds):
@@ -71,20 +91,35 @@ def wait_for_broker(compose, seconds):
         time.sleep(min(remaining, 0.2))
 
 
+def cancel_run(signum, frame):
+    raise KeyboardInterrupt
+
+
 def startup_controls():
-    with project() as (compose, env):
-        compose("build", "rabbitmq", timeout=300)
-        compose("run", "--rm", "--no-deps", "-T", "rabbitmq",
-                overrides={"PLAYGROUND_RABBITMQ_APP_PASSWORD": env["PLAYGROUND_RABBITMQ_OBSERVER_PASSWORD"]},
-                failure="Invalid RabbitMQ fixture configuration")
-        # Force a readiness timeout even when the broker starts very quickly.
-        compose("up", "--detach", "rabbitmq",
-                stdin='services: {rabbitmq: {healthcheck: {test: ["CMD", "false"]}}}')
-        try:
-            wait_for_broker(compose, 1)
-        except TimeoutError:
-            return
-        raise RuntimeError("Broker with a failing health check reported ready")
+    interrupted = False
+    previous = signal.signal(signal.SIGTERM, cancel_run)
+    try:
+        with project() as (compose, env):
+            compose("build", "rabbitmq", timeout=300)
+            compose("run", "--rm", "--no-deps", "-T", "rabbitmq",
+                    overrides={"PLAYGROUND_RABBITMQ_APP_PASSWORD": env["PLAYGROUND_RABBITMQ_OBSERVER_PASSWORD"]},
+                    failure="Invalid RabbitMQ fixture configuration")
+            # Interrupt a real partial project. Require the same teardown used
+            # for a cancelled live run, including the post-removal checks.
+            compose("up", "--detach", "rabbitmq",
+                    stdin='services: {rabbitmq: {healthcheck: {test: ["CMD", "false"]}}}')
+            try:
+                wait_for_broker(compose, 1)
+            except TimeoutError:
+                interrupted = True
+                signal.raise_signal(signal.SIGTERM)
+            raise RuntimeError("Expected interrupted startup after failed readiness")
+    except KeyboardInterrupt:
+        if not interrupted:
+            raise
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    print("Verified failed readiness, SIGTERM and partial project cleanup.")
 
 
 PROBE = Call("GET", "/rabbitmq-ready", 204, "fixture-ready")
@@ -173,53 +208,115 @@ def verify_publication(compose, env, urls, outcome, report):
         raise ValueError(f"Expected one {outcome} attempt per new authorization")
 
 
-def verify_stacks(primary, left, right):
-    with TemporaryDirectory() as directory:
-        server = Path(directory) / "playground"
-        evidence = Path(directory) / "payments.json"
-        subprocess.run(["go", "build", "-o", server, "./cmd/playground"], check=True, timeout=180)
-        inputs = dict(A_CUSTOMER_URL=primary["customer"], A_BANK_URL=primary["bank"],
-                      A_SERVER=str(server), A_REPORT=str(evidence))
-        subprocess.run(["go", "test", "-race", "-v", "-count=1", "-timeout=90s", "-tags=rabbitmq", "./rabbitmq"],
-                       env=os.environ | left | right | inputs, check=True, timeout=300)
-        report = json.loads(evidence.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+def check_private(data, inputs):
+    private = ["amqp://", "amqps://", "private-refund-trace", "private-broken-body", "paymentId"]
+    private.extend(value for key, value in inputs.items()
+                   if key[2:] in (*ROLES, "VHOST", "TOKEN", "TEST_TOKEN"))
+    if any(value in data for value in private):
+        raise ValueError("Private fixture data in AMQP checks")
+
+
+def check_client(binary, inputs, pending=False):
+    # Give the test binary and the isolated services their own process group.
+    # On interruption, terminate that group before Compose tears down its broker.
+    test = "^TestPendingShutdown$"
+    args = [binary, "-test.v", "-test.timeout=90s", "-test.run" if pending else "-test.skip", test]
+    with subprocess.Popen(args, env=os.environ | inputs, start_new_session=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as process:
+        try:
+            output, _ = process.communicate(timeout=100)
+        except (KeyboardInterrupt, subprocess.TimeoutExpired) as error:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+                process.communicate(timeout=6)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+            except ProcessLookupError:
+                pass
+            if isinstance(error, KeyboardInterrupt):
+                raise
+            raise RuntimeError("Independent AMQP checks timed out") from None
+    check_private(output, inputs)
+    expected = ["TestPendingShutdown"] if pending else [
+        "TestAccess", "TestIndependentRoutes", "TestSubscriberControls", "TestPayments",
+        "TestPayments/commands", *("TestPayments/" + case for case in
+                                   ("original", "independent", "race", "decline", "invalid", "unroutable", "lost", "shutdown")),
+        *("TestPayments/commands/" + case for case in
+          ("single", "first", "explicit-repeat", "changed-target", "another-command",
+           "declined", "unsupported", "malformed", "exhaust", "redeliver", "recovery"))]
+    cases = re.findall(r"^ *--- PASS: (\S+) \(([0-9.]+s)\)$", output, flags=re.MULTILINE)
+    passed = [name for name, duration in cases]
+    if process.returncode or sorted(passed) != sorted(expected):
+        # Only report controlled case names, even on a protocol error.
+        missing = [case for case in expected if case not in passed]
+        raise RuntimeError("Independent AMQP checks failed. Missing cases " + ", ".join(missing))
+    for name, duration in cases:
+        print(f"--- PASS: {name} ({duration})")
+
+
+def read_report(evidence, inputs):
+    raw = evidence.read_text(encoding="utf-8")
+    check_private(raw, inputs)
+    report = json.loads(raw, object_pairs_hook=unique_fields)
     cases = {"original", "independent", "race", "decline", "invalid", "unroutable", "lost", "shutdown"}
     if (set(report) != cases or report["invalid"]["id"] or
+            any(set(entry) != {"id", "trace"} for entry in report.values()) or
             len({entry["id"] for entry in report.values()}) != len(cases)):
         raise ValueError("Incomplete or overlapping payment evidence")
     return report
 
 
-def stop_worker(compose, env):
+def stop_worker(compose):
     # Check the actual queues after SIGTERM while the broker is still up.
     # A delivery left unacknowledged on disconnect would return to the queue.
     compose("stop", "--timeout", "6", "playground", timeout=12)
     state = compose("ps", "--all", "--format", "{{.State}} {{.ExitCode}}", "playground")
     if state.strip() != "exited 0":
         raise RuntimeError("Refund worker did not exit cleanly")
-    output = compose("exec", "-T", "rabbitmq", "rabbitmqctl", "--quiet", "list_queues",
-                     "-p", "run-" + env["PLAYGROUND_RABBITMQ_RUN_ID"], "--formatter=json",
-                     "name", "consumers", "messages", timeout=15)
-    counts = {row["name"]: (row["consumers"], row["messages"])
-              for row in json.loads(output, object_pairs_hook=unique_fields)}
-    for queue in ("payment.refunds", "payment.refunds.dead"):
-        if counts.get(queue) != (0, 0):
-            raise RuntimeError("Expected drained refund queues without consumers")
+    check_queues(compose)
+
+
+def check_queues(compose):
+    output = compose("exec", "-T", "rabbitmq", "sh", "-ec",
+                     'rabbitmqctl --quiet list_queues -p "run-$PLAYGROUND_RABBITMQ_RUN_ID" '
+                     '--formatter=json name consumers messages', timeout=15)
+    rows = json.loads(output, object_pairs_hook=unique_fields)
+    names = {"payment.reference", "payment.command.reference", "payment.refunds", "payment.refunds.dead"}
+    if (len(rows) != len(names) or {row["name"] for row in rows} != names
+            or any(row["consumers"] != 0 or row["messages"] != 0 for row in rows)):
+        raise RuntimeError("Expected drained queues without consumers or orphan subscriptions")
 
 
 def run():
     startup_controls()
-    with project() as (a, first), project("off") as (b, second):
+    with TemporaryDirectory() as directory, project() as (a, first), project("off") as (b, second):
+        server = Path(directory) / "playground"
+        binary = Path(directory) / "rabbitmq.test"
+        evidence = Path(directory) / "payments.json"
+        subprocess.run(["go", "build", "-o", server, "./cmd/playground"], check=True, timeout=180)
+        subprocess.run(["go", "test", "-c", "-race", "-o", binary, "-tags=rabbitmq", "./rabbitmq"],
+                       check=True, timeout=300)
         primary, left = start(a, first, "A_")
         isolated, right = start(b, second, "B_")
-        report = verify_stacks(primary, left, right)
+        inputs = dict(left | right, A_CUSTOMER_URL=primary["customer"], A_BANK_URL=primary["bank"],
+                      A_SERVER=str(server), A_REPORT=str(evidence))
+        check_client(binary, inputs)
+        report = read_report(evidence, inputs)
         verify_publication(a, first, primary, "confirmed", report)
         verify_publication(b, second, isolated, "unroutable", report)
-        stop_worker(a, first)
-        stop_worker(b, second)
+        stop_worker(a)
+        stop_worker(b)
+        check_client(binary, inputs, pending=True)
+        check_queues(a)
+        check_queues(b)
     print("Verified RabbitMQ isolation, replay, mandatory returns, lost confirms, refunds, "
           "redelivery, dead-letter routing, recovery and shutdown.")
 
 
 if __name__ == "__main__":
-    run()
+    signal.signal(signal.SIGTERM, cancel_run)
+    try:
+        run()
+    except KeyboardInterrupt:
+        raise SystemExit("RabbitMQ checks cancelled") from None
