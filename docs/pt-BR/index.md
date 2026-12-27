@@ -19,6 +19,9 @@ Execute o [perfil isolado do RabbitMQ](rabbitmq-run.md#overview) para
 [reentrega e rejeição](rabbitmq.md#failure).
 As [verificações HTTP atuais](rabbitmq.md#baseline) dispensam o broker.
 
+Revise a [proposta de contrato de relatórios no AWS S3](s3.md#overview) e os
+[exemplos offline](s3.md#object). O serviço padrão não faz requisições ao S3.
+
 Experimente [eventos em tempo real, exportações, recibos binários e anexos](streams.md#overview).
 Confira [validadores, negociação, paginação e relatórios](semantics.md#overview).
 Veja como [verificar imagens versionadas e restaurar uma versão anterior](release.md).
