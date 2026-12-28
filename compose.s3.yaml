@@ -1,0 +1,25 @@
+services:
+  s3:
+    build: ./s3fixture
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:0:9000"
+    environment:
+      PLAYGROUND_S3_PREFIX: ${PLAYGROUND_S3_PREFIX:?missing test prefix}
+      PLAYGROUND_S3_WRITER_SECRET: ${PLAYGROUND_S3_WRITER_SECRET:?missing test writer}
+      PLAYGROUND_S3_READER_SECRET: ${PLAYGROUND_S3_READER_SECRET:?missing test reader}
+      PLAYGROUND_S3_SETUP_SECRET: ${PLAYGROUND_S3_SETUP_SECRET:?missing test setup}
+      PLAYGROUND_S3_CLEANUP_SECRET: ${PLAYGROUND_S3_CLEANUP_SECRET:?missing test cleanup}
+  playground:
+    environment:
+      NO_PROXY: customer,bank,s3,localhost,127.0.0.1
+      PLAYGROUND_S3_ENDPOINT: http://s3:9000
+      PLAYGROUND_S3_REGION: us-east-1
+      PLAYGROUND_S3_BUCKET: playground-reports
+      PLAYGROUND_S3_PREFIX: ${PLAYGROUND_S3_PREFIX:?missing test prefix}
+      PLAYGROUND_S3_WRITER_SECRET: ${PLAYGROUND_S3_WRITER_SECRET:?missing test writer}
+    depends_on:
+      s3:
+        condition: service_healthy

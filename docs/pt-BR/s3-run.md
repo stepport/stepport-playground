@@ -1,0 +1,150 @@
+<a id="overview"></a>
+# Verifique o acesso ao S3 localmente
+
+Use a versão de correção mais recente do Go 1.26, um compilador C para o
+detector de condições de corrida, Python 3.12 e Docker Compose v2 com
+`--wait` em um sistema POSIX. Use um daemon Docker local
+confiável e dados sintéticos. O build pode baixar imagens e módulos Go
+públicos. As verificações dispensam conta e credenciais da AWS e não
+fazem chamadas à AWS.
+
+Na raiz do repositório, use um terminal sem as variáveis `PLAYGROUND_S3_*`,
+`AWS_ENDPOINT_URL` e `AWS_ENDPOINT_URL_S3` definidas.
+
+```sh
+python3 -B scripts/s3.py
+```
+
+O [script](../../scripts/s3.py) confere se a simulação
+rejeita segredos repetidos e [remove o projeto iniciado parcialmente](#cleanup)
+após provocar uma falha na inicialização.
+Em seguida, adiciona a [configuração do S3](../../compose.s3.yaml) ao
+[ambiente padrão](../../compose.yaml) em dois projetos descartáveis com
+portas aleatórias em loopback. Cada um tem seu próprio bucket em memória,
+prefixo e credenciais. Os projetos rodam ao mesmo tempo. A CI executa o
+comando duas vezes com projetos novos. O ambiente padrão permanece intacto.
+
+Antes que o [cliente de teste](../../s3fixture/probe_test.go) faça as
+requisições assinadas ao S3, o script exige que `GET /health` retorne 204
+na simulação e 200 no Playground. O Playground valida as configurações
+ao iniciar. A [publicação de relatórios](s3.md#overview) ainda é uma proposta,
+portanto criar um relatório via HTTP não grava um objeto.
+
+<a id="configuration"></a>
+## Confira a configuração de inicialização
+
+Deixe o script gerar os valores. Qualquer variável `PLAYGROUND_S3_` no
+ambiente do serviço, mesmo vazia, ativa o perfil. O serviço exige as cinco
+configurações abaixo e rejeita nomes desconhecidos com esse prefixo antes
+de aceitar requisições.
+
+| Configuração do serviço | Valor obrigatório |
+|---|---|
+| `PLAYGROUND_S3_ENDPOINT` | `http://s3:9000` dentro do projeto |
+| `PLAYGROUND_S3_REGION` | `us-east-1` |
+| `PLAYGROUND_S3_BUCKET` | `playground-reports` |
+| `PLAYGROUND_S3_PREFIX` | `runs/`, 32 caracteres hexadecimais minúsculos aleatórios e `/` no final |
+| `PLAYGROUND_S3_WRITER_SECRET` | 64 caracteres hexadecimais minúsculos aleatórios, com valor diferente de `PLAYGROUND_TOKEN` |
+
+Mantenha separados os perfis de Redis, PostgreSQL e RabbitMQ. Combinações de
+perfis, configurações parciais, caminhos ambíguos e alterações do endpoint
+com variáveis como `AWS_ENDPOINT_URL` ou `AWS_ENDPOINT_URL_S3` impedem a
+inicialização. O cliente usa a porta de loopback do projeto e credenciais
+explícitas de teste. As chamadas ao S3 ignoram configurações da AWS
+do ambiente, serviços de metadados e proxies. Cada chamada tem prazo de
+500 ms, com redirecionamentos e novas tentativas automáticas desativados.
+
+<a id="roles"></a>
+## Verifique as quatro identidades
+
+A simulação recebe o mesmo prefixo e segredo de escrita, além de
+`PLAYGROUND_S3_READER_SECRET`, `PLAYGROUND_S3_SETUP_SECRET` e
+`PLAYGROUND_S3_CLEANUP_SECRET`. Use quatro segredos aleatórios distintos
+com o mesmo formato. A aplicação recebe apenas o segredo de escrita.
+
+| ID de acesso sintético | Operações permitidas | Escopo das chaves |
+|---|---|---|
+| `report-writer` | `PutObject` com `If-None-Match: *` | Sob `<prefix>reports/` |
+| `report-reader` | `GetObject` | Sob `<prefix>` |
+| `report-cleanup` | `DeleteObject` | Sob `<prefix>` |
+| `report-setup` | `PutObject` com `If-None-Match: *` e `GetObject` | Apenas `protected/sentinel` |
+
+Nos dois projetos, a identidade de escrita cria `<prefix>reports/probe.json`.
+Uma segunda gravação nessa chave deve retornar 412. A identidade de leitura
+confere os bytes originais, o tamanho, o tipo de conteúdo e os metadados.
+O cliente espera 403 ao listar o bucket, executar operações sem permissão
+ou usar o prefixo ou o segredo de leitura do outro projeto.
+
+Depois que a identidade de limpeza exclui o objeto de teste, a de leitura
+confere o 404 `NoSuchKey`. Um 404 `NoSuchBucket` indica um bucket incorreto.
+Um 403 não comprova ausência. A identidade de preparação lê a sentinela
+protegida antes e depois das verificações para confirmar que continua intacta.
+
+<a id="limits"></a>
+## Entenda os limites da simulação
+
+[Fixe o commit testado do Playground](index.md#isolation) para reproduzir a
+[simulação](../../s3fixture). O [Dockerfile](../../s3fixture/Dockerfile)
+usa o mesmo digest da imagem Go que o build do serviço. O
+[módulo Go separado](../../s3fixture/go.mod) e as [somas de verificação](../../s3fixture/go.sum)
+fixam as versões do cliente S3 do AWS SDK for Go v2 (`service/s3` v1.119.4)
+e do assinador SigV4 para as verificações locais.
+
+Use requisições com o bucket no caminho (`/bucket/key`), assinatura SigV4
+nos headers e SHA-256 do corpo. Mantenha a diferença entre relógios em
+até cinco minutos. O cliente de teste usa `WhenRequired` para o cálculo e
+a validação de checksums pelo SDK. A simulação aceita apenas as operações
+acima, com `x-id` opcional correspondente à operação. Use chaves de relatório
+sem ambiguidades. A simulação rejeita segmentos vazios, `.`, `..` e formas
+de codificação não canônicas no caminho, como uma barra codificada.
+Cada projeto comporta
+até 128 objetos com até 64 KiB de dados e 2 KiB de metadados do usuário
+por objeto.
+
+A simulação não oferece listagem do bucket, avaliação de políticas do IAM,
+TLS, versionamento, upload multipart ou armazenamento persistente.
+Sem `s3:ListBucket`, a AWS pode retornar 403 para uma chave ausente.
+Verifique as [permissões](s3.md#outcomes) separadamente
+antes de tirar conclusões sobre um bucket real.
+
+Administradores do Docker podem ver as configurações dos contêineres.
+Mantenha o rastreamento do shell desativado. Nunca compartilhe o conteúdo
+do ambiente, a saída de `docker inspect`, a configuração renderizada do
+Compose, segredos, tokens, headers assinados, query strings ou corpos de
+objetos. Use apenas credenciais descartáveis sobre HTTP local.
+
+<a id="cleanup"></a>
+## Remova apenas os seus projetos
+
+O script força um timeout na verificação de prontidão e envia um SIGTERM
+a si mesmo durante a inicialização parcial. Em caso de sucesso, falha,
+timeout ou interrupção, executa `docker compose down --volumes --rmi local`
+para cada projeto e usa o rótulo do projeto para
+[verificar se sobraram contêineres, redes e volumes](../../scripts/compose_checks.py).
+
+Um SIGKILL ou uma indisponibilidade do Docker pode interromper a limpeza.
+Quando o Docker estiver disponível, compare a saída de `docker compose ls --all`
+com os nomes completos dos projetos exibidos na sua execução interrompida.
+Antes de remover cada projeto, confira o diretório do repositório e se a
+execução terminou. Nunca faça uma limpeza global em um host Docker compartilhado.
+
+Na raiz do mesmo repositório, execute este exemplo em Bash com OpenSSL uma
+vez por projeto confirmado. Os valores novos permitem ao Compose interpretar
+a configuração sem recuperar segredos nem iniciar contêineres.
+
+```bash
+(
+  set -eu
+  set +x
+  read -r -p 'Verified project name > ' project
+  [[ "$project" =~ ^s3-[0-9a-f]{32}$ ]] || exit 1
+  export PLAYGROUND_S3_PREFIX="runs/$(openssl rand -hex 16)/"
+  for role in WRITER READER SETUP CLEANUP; do
+    export "PLAYGROUND_S3_${role}_SECRET=$(openssl rand -hex 32)"
+  done
+  docker compose --env-file /dev/null -p "$project" \
+    -f compose.yaml -f compose.s3.yaml down --volumes --rmi local
+)
+```
+
+Para voltar ao [ambiente padrão](index.md#run), use apenas `compose.yaml`.
