@@ -1,0 +1,183 @@
+package main
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+)
+
+const testPath = "/playground-reports/runs/0123456789abcdef0123456789abcdef/reports/"
+
+func fixtureSettings() map[string]string {
+	settings := map[string]string{"PLAYGROUND_S3_PREFIX": "runs/0123456789abcdef0123456789abcdef/"}
+	for i, role := range []string{"WRITER", "READER", "SETUP", "CLEANUP"} {
+		settings["PLAYGROUND_S3_"+role+"_SECRET"] = strings.Repeat(strconv.Itoa(i+1), 64)
+	}
+	return settings
+}
+
+func TestStoreSettings(t *testing.T) {
+	env := fixtureSettings()
+	load := func() *store { return newStore(func(key string) string { return env[key] }) }
+	if load() == nil {
+		t.Fatal("valid settings rejected")
+	}
+	for key, value := range env {
+		for _, invalid := range []string{"", value[:len(value)-1], value + "/", "G" + value[1:]} {
+			env[key] = invalid
+			if load() != nil {
+				t.Fatalf("invalid %s accepted", key)
+			}
+		}
+		env[key] = value
+	}
+	env["PLAYGROUND_S3_SETUP_SECRET"] = env["PLAYGROUND_S3_CLEANUP_SECRET"]
+	if load() != nil {
+		t.Fatal("shared credentials accepted")
+	}
+}
+
+func testStore() *store {
+	env := fixtureSettings()
+	return newStore(func(key string) string { return env[key] })
+}
+
+func signedRequest(t *testing.T, method, path, body string, headers http.Header, region string, when time.Time) *http.Request {
+	t.Helper()
+	req := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
+	if method == "PUT" {
+		req.Header.Set("If-None-Match", "*")
+	}
+	for name, values := range headers {
+		for _, value := range values {
+			req.Header.Add(name, value)
+		}
+	}
+	role := map[string]string{"GET": "reader", "PUT": "writer", "DELETE": "cleanup"}[method]
+	secret := fixtureSettings()["PLAYGROUND_S3_"+strings.ToUpper(role)+"_SECRET"]
+	creds := aws.Credentials{AccessKeyID: "report-" + role, SecretAccessKey: secret}
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+	req.Header.Set("X-Amz-Content-Sha256", digest)
+	if err := v4.NewSigner().SignHTTP(req.Context(), creds, req, digest, "s3", region, when,
+		func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true }); err != nil {
+		t.Fatal("could not sign synthetic request")
+	}
+	return req
+}
+
+func checkStore(t *testing.T, s *store, req *http.Request, status int, code string) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != status {
+		t.Fatalf("expected HTTP %d, got %d", status, w.Code)
+	}
+	if code != "" {
+		// Errors must not reflect headers, object names, credentials or payloads.
+		want := "<Error><Code>" + code + "</Code><Message>Fixture request rejected</Message></Error>"
+		if w.Body.String() != want || len(w.Header()) != 1 || w.Header().Get("Content-Type") != "application/xml" {
+			t.Fatalf("expected redacted %s response", code)
+		}
+	}
+	return w
+}
+
+func TestStoreAuthentication(t *testing.T) {
+	s := testStore()
+	checkStore(t, s, httptest.NewRequest("GET", "/health", nil), 204, "")
+	checkStore(t, s, httptest.NewRequest("GET", "/health?extra", nil), 403, "AccessDenied")
+	now := time.Now().UTC()
+	put := func(region string, when time.Time) *http.Request {
+		return signedRequest(t, "PUT", testPath+"private", "private", http.Header{"X-Amz-Meta-Id": {"private"}}, region, when)
+	}
+	for _, req := range []*http.Request{
+		put("us-west-2", now), put("us-east-1", now.Add(-6*time.Minute)), put("us-east-1", now.Add(6*time.Minute)),
+	} {
+		checkStore(t, s, req, 403, "AccessDenied")
+	}
+	for _, tamper := range []func(*http.Request){
+		func(r *http.Request) { r.Header.Del("Authorization") },
+		func(r *http.Request) { r.Header.Add("Authorization", r.Header.Get("Authorization")) },
+		func(r *http.Request) { r.Header.Set("Authorization", r.Header.Get("Authorization")+"0") },
+		func(r *http.Request) { r.Header.Set("X-Amz-Date", "invalid") },
+		func(r *http.Request) { r.Header.Set("X-Amz-Meta-Id", "changed") },
+		func(r *http.Request) { r.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD") },
+		func(r *http.Request) { r.Body = http.NoBody },
+		func(r *http.Request) { r.URL.Path += "changed" },
+	} {
+		req := put("us-east-1", now)
+		tamper(req)
+		checkStore(t, s, req, 403, "AccessDenied")
+	}
+	checkStore(t, s, put("us-east-1", now), 200, "")
+}
+
+func TestStoreRequestLimits(t *testing.T) {
+	s := testStore()
+	send := func(method, suffix, body string, headers http.Header, status int, code string) {
+		t.Helper()
+		req := signedRequest(t, method, testPath+suffix, body, headers, "us-east-1", time.Now())
+		checkStore(t, s, req, status, code)
+	}
+	for _, path := range []string{"", "../file", "./file", "a//b", "a%2Fb", "a?acl", "a?x-id=GetObject", "a?x-id=PutObject&x-id=PutObject"} {
+		send("PUT", path, "", nil, 403, "AccessDenied")
+	}
+	send("GET", "a", "body", nil, 403, "AccessDenied")
+	send("PUT", "a", "", http.Header{"If-None-Match": {"*"}}, 403, "AccessDenied")
+	send("PUT", "a", "", http.Header{"X-Amz-Copy-Source": {"source"}}, 403, "AccessDenied")
+	send("PUT", "a", "", http.Header{"X-Amz-Meta-Id": {"1", "2"}}, 400, "InvalidArgument")
+	send("PUT", "a", strings.Repeat("a", maxBody+1), nil, 413, "EntityTooLarge")
+	headers := http.Header{"X-Amz-Meta-Id": {strings.Repeat("a", maxMetadata-2)}}
+	headers.Set("X-Amz-Meta-B", "")
+	send("PUT", "a", "", headers, 400, "InvalidArgument")
+	headers.Del("X-Amz-Meta-B")
+	send("PUT", "a?x-id=PutObject", strings.Repeat("a", maxBody), headers, 200, "")
+	for i := 1; i < maxObjects; i++ {
+		send("PUT", strconv.Itoa(i), "", nil, 200, "")
+	}
+	send("PUT", "a", "", nil, 412, "PreconditionFailed")
+	send("PUT", "extra", "", nil, 503, "SlowDown")
+	send("DELETE", "a", "", nil, 204, "")
+	send("PUT", "extra", "", nil, 200, "")
+}
+
+func TestConditionalWritesHaveOneWinner(t *testing.T) {
+	s := testStore()
+	const path = testPath + "contested"
+	var results [8]*httptest.ResponseRecorder
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range results {
+		id := strconv.Itoa(i)
+		req := signedRequest(t, "PUT", path, id, http.Header{"X-Amz-Meta-Id": {id}}, "us-east-1", time.Now())
+		results[i] = httptest.NewRecorder()
+		wg.Go(func() {
+			<-start
+			s.ServeHTTP(results[i], req)
+		})
+	}
+	close(start)
+	wg.Wait()
+	winner := ""
+	for i, w := range results {
+		if w.Code == 200 && winner == "" {
+			winner = strconv.Itoa(i)
+		} else if w.Code != 412 {
+			t.Fatal("expected all competing writes to fail the precondition")
+		}
+	}
+	get := signedRequest(t, "GET", path, "", nil, "us-east-1", time.Now())
+	w := checkStore(t, s, get, 200, "")
+	if winner == "" || w.Body.String() != winner || w.Header().Get("X-Amz-Meta-Id") != winner {
+		t.Fatal("expected exactly one committed object with matching metadata")
+	}
+}
