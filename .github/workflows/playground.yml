@@ -35,7 +35,7 @@ jobs:
       - run: go test -race -coverprofile=coverage.out ./...
       - run: go tool cover -func=coverage.out
       - name: Repeat report write, cancellation and shutdown checks under the race detector
-        run: go test -race -shuffle=on -count=5 -run '^TestRedisReport(WriteBoundary|SkipsUnsuccessfulJobs)$' ./internal/payments
+        run: go test -race -shuffle=on -count=5 -run '^Test(Redis|S3)Report(WriteBoundary|SkipsUnsuccessfulJobs)$' ./internal/payments
 
   smoke:
     name: Compose smoke test
@@ -112,7 +112,7 @@ jobs:
         run: python3 -B scripts/rabbitmq.py
 
   s3:
-    name: Local S3 report permissions and isolation
+    name: S3 report publication, permissions and isolation
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

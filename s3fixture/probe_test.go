@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"net"
@@ -29,9 +30,9 @@ const (
 	probeDeadline = 500 * time.Millisecond
 )
 
-// The SDK signs every request. Even an unexpected endpoint resolution or
-// redirect must never send fixture credentials off the published local port.
-func probeClient(t *testing.T, endpoint, role, secret string) *s3.Client {
+// Even an unexpected endpoint resolution or redirect must never send
+// credentials off the published local port.
+func localClient(t *testing.T, endpoint string, timeout time.Duration) *http.Client {
 	t.Helper()
 	addr, err := netip.ParseAddrPort(strings.TrimPrefix(endpoint, "http://"))
 	if err != nil || addr.Addr() != netip.MustParseAddr("127.0.0.1") || addr.Port() == 0 || endpoint != "http://"+addr.String() {
@@ -46,6 +47,15 @@ func probeClient(t *testing.T, endpoint, role, secret string) *s3.Client {
 			return (&net.Dialer{}).DialContext(ctx, network, address)
 		},
 	}
+	return &http.Client{
+		Transport:     transport,
+		Timeout:       timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+func probeClient(t *testing.T, endpoint, role, secret string) *s3.Client {
+	t.Helper()
 	return s3.New(s3.Options{
 		BaseEndpoint: aws.String(endpoint),
 		Region:       "us-east-1",
@@ -53,11 +63,7 @@ func probeClient(t *testing.T, endpoint, role, secret string) *s3.Client {
 		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
 			return aws.Credentials{AccessKeyID: "report-" + role, SecretAccessKey: secret}, nil
 		}),
-		HTTPClient: &http.Client{
-			Transport:     transport,
-			Timeout:       probeDeadline,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+		HTTPClient:                 localClient(t, endpoint, probeDeadline),
 		Retryer:                    aws.NopRetryer{},
 		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
 		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
@@ -65,7 +71,7 @@ func probeClient(t *testing.T, endpoint, role, secret string) *s3.Client {
 	})
 }
 
-func probeStatus(t *testing.T, metadata middleware.Metadata, want int) {
+func probeStatus(t *testing.T, metadata middleware.Metadata, want int) http.Header {
 	t.Helper()
 	response, ok := awsmiddleware.GetRawResponse(metadata).(*smithyhttp.Response)
 	if !ok {
@@ -74,6 +80,7 @@ func probeStatus(t *testing.T, metadata middleware.Metadata, want int) {
 	if response.StatusCode != want {
 		t.Fatalf("expected HTTP %d, got %d", want, response.StatusCode)
 	}
+	return response.Header
 }
 
 // Check both levels. A bare 404 cannot establish that an object is absent.
@@ -108,6 +115,11 @@ func TestProfile(t *testing.T) {
 			t.Fatal("expected different projects with unique run prefixes and ports")
 		}
 		seen[prefix], seen[endpoint] = true, true
+		api, token := os.Getenv(project+"_HTTP"), os.Getenv(project+"_TOKEN")
+		if !secretPattern.MatchString(token) || seen[token] || seen[api] {
+			t.Fatal("expected a separate Playground and bearer token")
+		}
+		seen[api], seen[token] = true, true
 		for _, role := range roles {
 			secret := os.Getenv(project + "_" + strings.ToUpper(role) + "_SECRET")
 			if !secretPattern.MatchString(secret) || seen[secret] {
@@ -140,7 +152,8 @@ func TestProfile(t *testing.T) {
 			probeGet(t, reader, "missing-bucket", key, "", 404, "NoSuchBucket")
 			probePut(t, setup, sentinel, protected, nil, 403, "AccessDenied")
 			probePut(t, setup, sentinel, protected, conditional, 200, "")
-			probeGet(t, setup, probeBucket, sentinel, protected, 200, "")
+			// Observe the service before the writer probe adds its own requests.
+			probeReports(t, project, prefix, protected, reader, setup, cleanup)
 			probePut(t, writer, key, report, nil, 403, "AccessDenied")
 			probePut(t, writer, key, report, conditional, 200, "")
 			probePut(t, writer, key, "replacement", conditional, 412, "PreconditionFailed")
@@ -193,7 +206,12 @@ func probePut(t *testing.T, client *s3.Client, key, body string, condition *stri
 	}
 }
 
-func probeGet(t *testing.T, client *s3.Client, bucket, key, want string, status int, code string) {
+func probeGet(t *testing.T, client *s3.Client, bucket, key, want string, status int, code string) http.Header {
+	t.Helper()
+	return checkObject(t, client, bucket, key, want, "probe", status, code)
+}
+
+func checkObject(t *testing.T, client *s3.Client, bucket, key, want, id string, status int, code string) http.Header {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), probeDeadline)
 	defer cancel()
@@ -203,15 +221,17 @@ func probeGet(t *testing.T, client *s3.Client, bucket, key, want string, status 
 	}
 	probeError(t, err, status, code)
 	if err != nil {
-		return
+		return nil
 	}
-	probeStatus(t, out.ResultMetadata, status)
+	headers := probeStatus(t, out.ResultMetadata, status)
 	body, err := io.ReadAll(io.LimitReader(out.Body, (64<<10)+1))
-	if err != nil || string(body) != want || aws.ToInt64(out.ContentLength) != int64(len(want)) ||
+	if err != nil || sha256.Sum256(body) != sha256.Sum256([]byte(want)) || string(body) != want ||
+		out.ContentLength == nil || *out.ContentLength != int64(len(want)) ||
 		aws.ToString(out.ContentType) != "application/json" || len(out.Metadata) != 2 ||
-		out.Metadata["report-version"] != "1" || out.Metadata["report-id"] != "probe" {
+		out.Metadata["report-version"] != "1" || out.Metadata["report-id"] != id {
 		t.Fatal("unexpected object bytes or metadata")
 	}
+	return headers
 }
 
 func probeDelete(t *testing.T, client *s3.Client, key string, status int, code string) {

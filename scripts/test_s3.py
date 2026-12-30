@@ -1,12 +1,15 @@
 """Test local S3 profile isolation, deadlines and cleanup without Docker."""
 
+import io
+import json
 import os
 import signal
 import subprocess
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 
 import s3
+from test_smoke import event, journal
 
 
 @patch.dict(os.environ, {}, clear=True)
@@ -93,16 +96,56 @@ class S3FixtureTest(unittest.TestCase):
 
     @patch("s3.subprocess.run")
     def test_probe_requires_success_and_redacts_diagnostics(self, run):
-        raw = "probe_test.go:55: Authorization: private /key?X-Amz-Signature=private"
+        raw = "probe_test.go:55: Authorization: private /key?X-Amz-Signature=private\nreports_test.go:12: private"
         for failure in (subprocess.CompletedProcess([], 1, raw, raw), subprocess.CompletedProcess([], 0, "", ""),
                         subprocess.TimeoutExpired([], 1, stderr=raw)):
             run.side_effect = [failure]
             with self.assertRaises(RuntimeError) as caught:
                 s3.check_profile("probe", {"A_PREFIX": "private"})
             self.assertNotIn("private", str(caught.exception))
+            if isinstance(failure, subprocess.CompletedProcess) and failure.returncode:
+                self.assertIn("reports_test.go:12", str(caught.exception))
         run.side_effect = [subprocess.CompletedProcess([], 0, "--- PASS: TestProfile (0.00s)", "")]
         s3.check_profile("probe", {"A_PREFIX": "private"})
         self.assertEqual(run.call_args.kwargs["env"], {"A_PREFIX": "private"})
+
+    @patch("s3.checked_open")
+    def test_check_calls_requires_exact_unfiltered_journals(self, checked_open):
+        compose = Mock(return_value="127.0.0.1:8080")
+        customer = event("1", "GET", "/customers/" + s3.CUSTOMER, 200)
+        bank = event("2", "POST", "/authorizations", 200,
+                     {"customerId": s3.CUSTOMER, "amount": 1250, "currency": "BRL"})
+        for call in (customer, bank):
+            call["request"]["headers"]["X-Correlation-ID"] = "s3-A-1250"
+
+        def reply(*calls):
+            return io.BytesIO(json.dumps(journal(*calls)).encode())
+
+        checked_open.side_effect = [reply(customer), reply(bank)]
+        s3.check_calls(compose, "A", (1250,))
+        self.assertEqual([call.args[1].selector for call in checked_open.call_args_list],
+                         ["/__admin/requests", "/__admin/requests"])
+        checked_open.side_effect = [reply(customer)]
+        with self.assertRaisesRegex(ValueError, "customer received 1 calls, expected 0"):
+            s3.check_calls(compose, "A", ())
+        checked_open.side_effect = [reply(customer), reply(bank, bank)]
+        with self.assertRaisesRegex(ValueError, "bank received 2 calls, expected 1"):
+            s3.check_calls(compose, "A", (1250,))
+
+    @patch("builtins.print")
+    @patch("s3.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", ""))
+    def test_runner_checks_both_projects_and_removes_them(self, run, output):
+        with (patch("s3.startup_controls"), patch("s3.check_calls") as journals,
+              patch("s3.start", side_effect=[{"A_HTTP": "first"}, {"B_HTTP": "second"}]) as start,
+              patch("s3.check_profile") as probe):
+            s3.main()
+        self.assertEqual([c.args[2] for c in start.call_args_list], ["A", "B"])
+        first, second = (c.args[0] for c in start.call_args_list)
+        self.assertIsNot(first, second)
+        probe.assert_called_once_with(ANY, {"A_HTTP": "first", "B_HTTP": "second"})
+        self.assertEqual(journals.call_args_list, [call(first, "A", (1250, 9999, 2000)),
+                                                  call(second, "B", (1250, 9999, 2000))])
+        self.assertEqual(len({c.args[0][3] for c in run.call_args_list if "down" in c.args[0]}), 2)
 
     @patch("s3.subprocess.run", side_effect=KeyboardInterrupt)
     def test_restores_signal_handler(self, run):

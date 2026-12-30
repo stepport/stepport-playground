@@ -25,9 +25,37 @@ projects. The default stack stays unchanged.
 
 Before the [test client](../../s3fixture/probe_test.go) makes signed S3
 requests, the runner requires `GET /health` to return 204 from the fixture
-and 200 from the Playground. The Playground validates its settings at
-startup. [Report publication](s3.md#overview) is still proposed, so
-creating an HTTP report does not write an object.
+and 200 from the Playground. The service validates its settings at startup.
+
+<a id="publication"></a>
+## Verify the submitted count
+
+In each project the [HTTP probe](../../s3fixture/reports_test.go) submits
+an empty report, holds another after two payments and submits a third
+successful job after three payments. Save the ID and relative `Location`
+from each 202. Poll with GET only. Release the held job once, after
+the third payment. The probe separately checks that repeating the PUT
+returns 409 without another write.
+
+Expect counts **0, 2 and 3**. For each `COMPLETED` job, use the reader to
+fetch `<prefix>reports/{id}.json` directly. Compare the original ID,
+[exact bytes and metadata](s3.md#object) with the submission snapshot.
+The held key must be absent both before and after the third payment
+until release. An invalid mode returns 400 without a job. Explicit
+`mode=fail` ends in `FAILED` without a count or an object.
+
+Each eligible job has one conditional write with a 500 ms deadline.
+The worker leaves the job pending while awaiting confirmation. Status
+reads remain available. Shutdown cancels in-flight writes. A lost reply
+can leave an object even when the job fails. [Check the key](s3.md#outcomes)
+before drawing conclusions. Never repeat a write to settle uncertainty.
+
+The runner verifies exactly three customer lookups and three bank calls
+in each project. Only the setup identity can read the simulation's
+`X-Fixture-Writer-Attempts` and `X-Fixture-Objects` headers on the
+protected sentinel. Before the separate role probes, expect three
+writer attempts, three objects and then zero objects after cleanup.
+These counters are local test evidence, outside the AWS API contract.
 
 <a id="configuration"></a>
 ## Check startup settings

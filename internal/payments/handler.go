@@ -92,6 +92,7 @@ func New(cfg Config) (*Handler, error) {
 		if err := cfg.S3.validate(cfg.Token); err != nil {
 			return nil, err
 		}
+		s.reports.write = cfg.S3.writer(s3Transport())
 	}
 	if replay && reports || (replay || reports) && cfg.PostgresURL != "" {
 		return nil, errors.New("choose only one of Redis replay, Redis reports or PostgreSQL for this run")

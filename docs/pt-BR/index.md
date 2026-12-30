@@ -19,9 +19,9 @@ Execute o [perfil isolado do RabbitMQ](rabbitmq-run.md#overview) para
 [reentrega e rejeição](rabbitmq.md#failure).
 As [verificações HTTP atuais](rabbitmq.md#baseline) dispensam o broker.
 
-Execute as [verificações isoladas do S3](s3-run.md#overview) para testar o
-acesso a uma simulação local. A publicação de relatórios ainda é uma
-[proposta](s3.md#overview). Você pode revisar os [exemplos de objetos](s3.md#object) offline.
+Execute as [verificações isoladas do S3](s3-run.md#overview) para solicitar um
+relatório via HTTP e ler o [objeto publicado](s3.md#object) de forma independente.
+A simulação local dispensa conta AWS. O ambiente padrão não faz chamadas ao S3.
 
 Experimente [eventos em tempo real, exportações, recibos binários e anexos](streams.md#overview).
 Confira [validadores, negociação, paginação e relatórios](semantics.md#overview).
