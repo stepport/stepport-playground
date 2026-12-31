@@ -169,7 +169,8 @@ func TestFixtureEvidenceIsLimitedToSetup(t *testing.T) {
 	}
 	check := func(h http.Header, attempts, objects string) {
 		t.Helper()
-		if h.Get("X-Fixture-Writer-Attempts") != attempts || h.Get("X-Fixture-Objects") != objects {
+		if h.Get("X-Fixture-Writer-Attempts") != attempts || h.Get("X-Fixture-Objects") != objects ||
+			h.Get("X-Fixture-Report-Attempts") != "" {
 			t.Fatal("unexpected or exposed fixture counters")
 		}
 	}
@@ -182,6 +183,63 @@ func TestFixtureEvidenceIsLimitedToSetup(t *testing.T) {
 	check(send("GET", sentinel, 200), "3", "1")
 	check(send("DELETE", report, 204), "", "")
 	check(send("GET", sentinel, 200), "3", "0")
+}
+
+func TestFixtureReportAttempts(t *testing.T) {
+	s := testStore()
+	const sentinel = "/playground-reports/protected/sentinel"
+	const report = testPath + "R_2-1.json"
+	send := func(method, path string, h http.Header, status int, code string) http.Header {
+		t.Helper()
+		req := signedRequest(t, method, path, "", h, "us-east-1", time.Now())
+		return checkStore(t, s, req, status, code).Header()
+	}
+	selectID := func(ids ...string) http.Header {
+		return http.Header{"X-Fixture-Report-Id": ids}
+	}
+	attempts := func(id string, want int) {
+		t.Helper()
+		h := send("GET", sentinel, selectID(id), 200, "")
+		if h.Get("X-Fixture-Report-Attempts") != strconv.Itoa(want) {
+			t.Fatal("unexpected report attempt count")
+		}
+	}
+	send("PUT", sentinel, nil, 200, "")
+	attempts("R_2-1", 0)
+	send("PUT", report, nil, 200, "")
+	send("PUT", testPath+"another.json", nil, 200, "")
+	send("PUT", report, nil, 412, "PreconditionFailed")
+	send("PUT", report, http.Header{"If-None-Match": {"*"}}, 403, "AccessDenied")
+	send("PUT", strings.Replace(report, "playground-reports", "other", 1), nil, 404, "NoSuchBucket")
+	send("PUT", strings.Replace(report, "runs", "other", 1), nil, 403, "AccessDenied")
+	tampered := signedRequest(t, "PUT", report, "", nil, "us-east-1", time.Now())
+	tampered.Header.Del("Authorization")
+	checkStore(t, s, tampered, 403, "AccessDenied")
+	attempts("R_2-1", 3)
+	attempts("another", 1)
+	attempts("r_2-1", 0)
+	send("DELETE", report, nil, 204, "")
+	attempts("R_2-1", 3)
+
+	for _, h := range []http.Header{selectID(""), selectID("x", "x"), selectID("../x"), selectID(strings.Repeat("a", 65))} {
+		send("GET", sentinel, h, 403, "AccessDenied")
+	}
+	send("GET", testPath+"another.json", selectID("another"), 403, "AccessDenied")
+	send("PUT", sentinel, selectID("another"), 403, "AccessDenied")
+	unsigned := signedRequest(t, "GET", sentinel, "", nil, "us-east-1", time.Now())
+	unsigned.Header.Set("X-Fixture-Report-Id", "another")
+	checkStore(t, s, unsigned, 403, "AccessDenied")
+
+	// Deletion must not make room for misleading, partial evidence.
+	for i := 2; i < maxObjects; i++ {
+		path := testPath + strconv.Itoa(i) + ".json"
+		send("PUT", path, nil, 200, "")
+		send("DELETE", path, nil, 204, "")
+	}
+	attempts("R_2-1", 3)
+	send("PUT", testPath+"overflow.json", nil, 200, "")
+	send("GET", sentinel, selectID("overflow"), 503, "SlowDown")
+	send("GET", sentinel, nil, 200, "")
 }
 
 func TestControlPermissions(t *testing.T) {

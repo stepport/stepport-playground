@@ -181,8 +181,8 @@ def main():
                 check_profile(probe, settings)
                 for label, (compose, _) in (("A", first), ("B", second)):
                     check_calls(compose, label, (1250, 9999, 2000))
-        print("Verified signed S3 operations, report counts 0, 2 and 3, integrity and seven negative controls, "
-              "failure, isolation, "
+        print("Verified signed S3 operations, report counts 0, 2 and 3, overlapping holds, expiry, "
+              "writes per key, integrity and seven negative controls, failure, isolation, "
               "dependency calls and cleanup in both projects.")
     finally:
         signal.signal(signal.SIGTERM, previous)
