@@ -30,19 +30,32 @@ and 200 from the Playground. The service validates its settings at startup.
 <a id="publication"></a>
 ## Verify the submitted count
 
-In each project the [HTTP probe](../../s3fixture/reports_test.go) submits
-an empty report, holds another after two payments and submits a third
-successful job after three payments. Save the ID and relative `Location`
-from each 202. Poll with GET only. Release the held job once, after
-the third payment. The probe separately checks that repeating the PUT
-returns 409 without another write.
+In each project the [HTTP probe](../../s3fixture/reports_test.go) saves
+each distinct ID and checks the relative `Location` from the 202 response.
+For each `COMPLETED` job, use the reader to fetch
+`<prefix>reports/{id}.json` directly. Compare the original ID,
+[exact bytes and metadata](s3.md#object) with the
+[known payments](s3.md#snapshot) at submission.
 
-Expect counts **0, 2 and 3**. For each `COMPLETED` job, use the reader to
-fetch `<prefix>reports/{id}.json` directly. Compare the original ID,
-[exact bytes and metadata](s3.md#object) with the submission snapshot.
-The held key must be absent both before and after the third payment
-until release. An invalid mode returns 400 without a job. Explicit
-`mode=fail` ends in `FAILED` without a count or an object.
+1. Submit `POST /reports` before any payments. Expect count **0**.
+2. Create payments of 1250 and 9999 BRL centavos. Count both 201 responses,
+   including the decline. Send `POST /reports?mode=hold`. Check `PENDING`,
+   404 `NoSuchKey` and zero writes before and after the payment of 2000.
+3. Start another hold after the third payment. Release only the first
+   with an empty PUT to its `Location` before six seconds. Expect 204,
+   then count **2** in both HTTP and S3. A separate repeat PUT must return
+   409 `REPORT_NOT_PENDING`. The other job must remain pending.
+4. Check that an invalid mode returns 400 without creating a job and
+   `mode=fail` ends in `FAILED`. Submit a fresh automatic report. Expect
+   **3** in its own key and still **2** in the first held report.
+5. Let the second hold expire. Expect `FAILED` and a 409 on late release.
+   Both failures omit the count and leave their keys absent with zero writes.
+
+Automatic and failing jobs have a 150 ms delay. Poll status by GET only,
+starting immediately and waiting 50 ms between reads for up to three
+seconds. For expiry, first wait out any time remaining until six seconds
+after the second hold's 202 response. The probe stops on cancellation. Each
+S3 check takes one reading. Absence describes only that instant.
 
 Each eligible job has one conditional write with a 500 ms deadline.
 The worker leaves the job pending while awaiting confirmation. Status
@@ -50,12 +63,33 @@ reads remain available. Shutdown cancels in-flight writes. A lost reply
 can leave an object even when the job fails. [Check the key](s3.md#outcomes)
 before drawing conclusions. Never repeat a write to settle uncertainty.
 
-The runner verifies exactly three customer lookups and three bank calls
-in each project. Only the setup identity can read the simulation's
-`X-Fixture-Writer-Attempts` and `X-Fixture-Objects` headers on the
-protected sentinel. Before the separate role probes, expect three
-writer attempts, three objects and then zero objects after cleanup.
-These counters are local test evidence, outside the AWS API contract.
+Run the [virtual clock tests](../../internal/payments/s3_test.go) to
+release two holds just before expiry, finish their writes in reverse
+order and check shutdown with a held job or a write in flight.
+
+```sh
+go test -race -count=1 ./internal/payments -run '^TestS3'
+```
+
+<a id="attempts"></a>
+## Count writes by key
+
+Only `report-setup` can read `protected/sentinel` outside the run prefix.
+Sign its `GetObject` with the optional `X-Fixture-Report-Id` header set
+to the original 202 ID. Expect a single `X-Fixture-Report-Attempts`
+response header for `<prefix>reports/{id}.json`. The [local fixture](../../s3fixture/store.go)
+counts authenticated writer PUTs before checking permissions and
+preconditions, including rejected retries. After 128 distinct report IDs,
+an additional ID makes these per-key checks fail with 503. These headers
+are local test evidence outside the AWS and Playground APIs.
+
+Expect one attempt for each published key even after repeated GETs, a
+conflicting release and deletion. Recheck status after cleanup. The key
+must stay absent and the sentinel unchanged. Before the separate role
+probes, expect `X-Fixture-Writer-Attempts` to total three and
+`X-Fixture-Objects` to fall from three to zero. The runner checks both
+dependency journals for exactly three customer lookups and three bank
+calls per project.
 
 <a id="integrity"></a>
 ## Detect incorrect reports

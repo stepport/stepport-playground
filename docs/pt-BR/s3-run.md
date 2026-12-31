@@ -31,19 +31,34 @@ na simulação e 200 no Playground. O serviço valida a configuração ao inicia
 <a id="publication"></a>
 ## Confira a contagem do momento da solicitação
 
-Em cada projeto, o [cliente HTTP](../../s3fixture/reports_test.go) solicita
-um relatório sem pagamentos, retém outro após dois pagamentos e solicita um
-terceiro relatório bem-sucedido após três pagamentos. Guarde o ID e o
-`Location` relativo de cada 202. Consulte o estado somente com GET. Libere
-o relatório retido uma vez, depois do terceiro pagamento. O teste verifica
-separadamente que a repetição do PUT retorna 409 sem gravar de novo.
+Em cada projeto, o [cliente HTTP](../../s3fixture/reports_test.go) guarda
+cada ID distinto e confere o `Location` relativo da resposta 202. Para cada
+tarefa com estado `COMPLETED`, use a identidade de leitura para buscar
+`<prefix>reports/{id}.json` diretamente. Compare o ID original,
+os [bytes exatos e os metadados](s3.md#object) com os
+[pagamentos conhecidos](s3.md#snapshot) no momento da solicitação.
 
-Espere as contagens **0, 2 e 3**. Para cada tarefa com estado `COMPLETED`,
-use a identidade de leitura para buscar `<prefix>reports/{id}.json`
-diretamente. Compare o ID original, os [bytes exatos e os metadados](s3.md#object)
-com os dados do momento da solicitação. A chave retida deve continuar ausente
-antes e depois do terceiro pagamento, até a liberação. Um modo inválido retorna
-400 sem criar tarefa. O modo `mode=fail` termina em `FAILED` sem contagem nem objeto.
+1. Envie `POST /reports` antes de criar pagamentos. Espere a contagem **0**.
+2. Crie pagamentos de 1250 e 9999 centavos em BRL. Conte as duas respostas
+   201, inclusive a recusa. Envie `POST /reports?mode=hold`. Confira
+   `PENDING`, 404 `NoSuchKey` e zero gravações antes e depois do pagamento de 2000.
+3. Retenha outro relatório após o terceiro pagamento. Libere apenas o primeiro
+   com um PUT vazio para seu `Location` antes de seis segundos. Espere 204
+   e a contagem **2** tanto no HTTP quanto no S3. Um segundo PUT separado deve
+   retornar 409 `REPORT_NOT_PENDING`. A outra tarefa deve continuar pendente.
+4. Confira se um modo inválido retorna 400 sem criar tarefa e se `mode=fail`
+   termina em `FAILED`. Solicite um novo relatório automático. Espere **3**
+   em sua própria chave e ainda **2** no primeiro relatório retido.
+5. Deixe a segunda retenção expirar. Espere `FAILED` e 409 na tentativa de
+   liberação tardia. Ambas as falhas omitem a contagem e deixam as chaves
+   ausentes sem tentativas de gravação.
+
+As tarefas automáticas e as de falha têm um atraso de 150 ms. Consulte o
+estado apenas com GET, começando imediatamente e aguardando 50 ms entre
+leituras por até três segundos. Para observar a expiração, espere primeiro
+o tempo restante até completar seis segundos após o 202 da segunda retenção.
+O cancelamento interrompe o teste. Cada verificação no S3 faz uma leitura.
+A ausência descreve apenas aquele instante.
 
 Cada tarefa elegível faz uma única gravação condicional com prazo de 500 ms.
 O serviço mantém a tarefa pendente enquanto aguarda a confirmação e permite
@@ -52,12 +67,35 @@ Se a resposta se perder, pode existir um objeto mesmo que a tarefa falhe.
 [Confira a chave](s3.md#outcomes) antes de concluir o que ocorreu. Nunca
 repita a gravação para resolver a dúvida.
 
-O script verifica exatamente três consultas ao cliente e três chamadas ao
-banco em cada projeto. Somente a identidade de preparação pode ler os headers
-`X-Fixture-Writer-Attempts` e `X-Fixture-Objects` da simulação na sentinela
-protegida. Antes dos testes separados de permissão, espere três tentativas
-de gravação, três objetos e depois zero objetos após a limpeza. Esses
-contadores são evidências do teste local e ficam fora do contrato da API da AWS.
+Execute os [testes com relógio virtual](../../internal/payments/s3_test.go)
+para liberar duas tarefas logo antes da expiração, concluir as gravações em
+ordem inversa e conferir o encerramento com uma tarefa retida ou uma
+gravação em curso.
+
+```sh
+go test -race -count=1 ./internal/payments -run '^TestS3'
+```
+
+<a id="attempts"></a>
+## Conte as gravações por chave
+
+Somente `report-setup` pode ler `protected/sentinel` fora do prefixo da execução.
+Assine o `GetObject` da sentinela com o header opcional `X-Fixture-Report-Id`
+contendo o ID original do 202. Espere um único header de resposta
+`X-Fixture-Report-Attempts` para `<prefix>reports/{id}.json`.
+A [simulação local](../../s3fixture/store.go) conta os PUTs autenticados do
+gravador antes de verificar permissões e pré-condições, inclusive repetições
+recusadas. Após 128 IDs de relatório distintos, um ID adicional faz essas
+consultas por chave falharem com 503. Esses headers são evidências do teste
+local e ficam fora das APIs da AWS e do Playground.
+
+Espere uma tentativa por chave publicada mesmo após GETs repetidos, uma
+liberação em conflito e a exclusão. Consulte o estado após a limpeza.
+A chave deve continuar ausente e a sentinela intacta. Antes dos testes
+separados de permissão, espere que `X-Fixture-Writer-Attempts` totalize
+três e que `X-Fixture-Objects` passe de três para zero. O script confere
+nos registros das duas dependências se houve exatamente três consultas
+ao cliente e três chamadas ao banco por projeto.
 
 <a id="integrity"></a>
 ## Detecte relatórios incorretos

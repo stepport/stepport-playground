@@ -19,6 +19,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 const customer = "11111111-1111-4111-8111-111111111111"
@@ -114,7 +115,11 @@ func (api reportAPI) poll(t *testing.T, id string, want fields) {
 		if !maps.Equal(result, fields{"id": id, "status": "PENDING"}) {
 			t.Fatal("unexpected report status or count")
 		}
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Fatal("report status deadline exceeded")
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 }
 
@@ -132,6 +137,17 @@ func probeReports(t *testing.T, project, prefix, protected string, reader, setup
 			t.Fatal("unexpected writer attempt or object count")
 		}
 	}
+	attempts := func(id string, want int) {
+		t.Helper()
+		h := probeGet(t, setup, probeBucket, "protected/sentinel", protected, 200, "", func(o *s3.Options) {
+			o.APIOptions = append(o.APIOptions, smithyhttp.SetHeaderValue("X-Fixture-Report-Id", id))
+		})
+		values := h.Values("X-Fixture-Report-Attempts")
+		if len(values) != 1 || values[0] != strconv.Itoa(want) {
+			t.Fatalf("expected %d authenticated writes to the report key", want)
+		}
+	}
+	payments := 0
 	seed := func(amount int, decision string) {
 		t.Helper()
 		got := api.send(t, ctx, "POST", "/payments", 201, amount)
@@ -142,10 +158,29 @@ func probeReports(t *testing.T, project, prefix, protected string, reader, setup
 		if !maps.Equal(got, want) {
 			t.Fatal("unexpected payment decision")
 		}
+		payments++
 	}
 	key := func(id string) string { return prefix + "reports/" + id + ".json" }
 	complete := func(id string, count int) fields {
 		return fields{"id": id, "status": "COMPLETED", "count": json.Number(strconv.Itoa(count))}
+	}
+	status := func(id string, want fields) {
+		t.Helper()
+		if !maps.Equal(api.send(t, ctx, "GET", "/reports/"+id, 200, 0), want) {
+			t.Fatal("unexpected report status or count")
+		}
+	}
+	pending := func(id string) {
+		t.Helper()
+		status(id, fields{"id": id, "status": "PENDING"})
+		probeGet(t, reader, probeBucket, key(id), "", 404, "NoSuchKey")
+		attempts(id, 0)
+	}
+	conflict := func(id string) {
+		t.Helper()
+		if !maps.Equal(api.send(t, ctx, "PUT", "/reports/"+id, 409, 0), fields{"code": "REPORT_NOT_PENDING"}) {
+			t.Fatal("expected release conflict")
+		}
 	}
 	published := func(id string, count int) reportObject {
 		t.Helper()
@@ -153,36 +188,35 @@ func probeReports(t *testing.T, project, prefix, protected string, reader, setup
 		if diff := compareReport(got, id, count); diff != (differences{}) {
 			t.Fatalf("report differs from submission snapshot: %+v", diff)
 		}
+		attempts(id, 1)
 		return got
 	}
 
 	counters(0, 0)
 	empty := api.submit(t, "")
-	api.poll(t, empty, complete(empty, 0))
-	published(empty, 0)
+	api.poll(t, empty, complete(empty, payments))
+	published(empty, payments)
 	counters(1, 1)
 
 	seed(1250, "AUTHORIZED")
 	seed(9999, "DECLINED")
+	heldCount := payments
 	held := api.submit(t, "?mode=hold")
-	path := "/reports/" + held
-	pending := func() {
-		t.Helper()
-		if !maps.Equal(api.send(t, ctx, "GET", path, 200, 0), fields{"id": held, "status": "PENDING"}) {
-			t.Fatal("report did not stay pending")
-		}
-		probeGet(t, reader, probeBucket, key(held), "", 404, "NoSuchKey")
-	}
-	pending()
+	pending(held)
 	seed(2000, "AUTHORIZED")
-	pending()
+	// Overlap two holds with different snapshots. Only release the first.
+	expiring := api.submit(t, "?mode=hold")
+	expiry := time.Now().Add(6 * time.Second)
+	pending(expiring)
+	pending(held)
 	counters(1, 1)
-	api.send(t, ctx, "PUT", path, 204, 0)
-	api.poll(t, held, complete(held, 2))
-	published(held, 2)
-	if !maps.Equal(api.send(t, ctx, "PUT", path, 409, 0), fields{"code": "REPORT_NOT_PENDING"}) {
-		t.Fatal("expected release conflict")
-	}
+	api.send(t, ctx, "PUT", "/reports/"+held, 204, 0)
+	api.poll(t, held, complete(held, heldCount))
+	published(held, heldCount)
+	conflict(held)
+	status(held, complete(held, heldCount))
+	attempts(held, 1)
+	pending(expiring)
 	counters(2, 2)
 
 	if !maps.Equal(api.send(t, ctx, "POST", "/reports?mode=invalid", 400, 0), fields{"code": "INVALID_REQUEST"}) {
@@ -191,35 +225,48 @@ func probeReports(t *testing.T, project, prefix, protected string, reader, setup
 	failed := api.submit(t, "?mode=fail")
 	api.poll(t, failed, fields{"id": failed, "status": "FAILED"})
 	probeGet(t, reader, probeBucket, key(failed), "", 404, "NoSuchKey")
+	attempts(failed, 0)
 	counters(2, 2)
 
+	nextCount := payments
 	next := api.submit(t, "")
-	api.poll(t, next, complete(next, 3))
-	published(next, 3)
-	stable := func() {
-		t.Helper()
-		if !maps.Equal(api.send(t, ctx, "GET", path, 200, 0), complete(held, 2)) {
-			t.Fatal("completed report changed")
-		}
-	}
-	stable()
-	original := published(held, 2)
+	api.poll(t, next, complete(next, nextCount))
+	published(next, nextCount)
+	status(held, complete(held, heldCount))
+	original := published(held, heldCount)
 	// The held object is valid but must not satisfy another submission.
-	if diff := compareReport(original, next, 3); !diff.fields || !diff.metadata || !diff.bytes || !diff.digest {
+	if diff := compareReport(original, next, nextCount); !diff.fields || !diff.metadata || !diff.bytes || !diff.digest {
 		t.Fatal("accepted evidence from a different report")
 	}
 	counters(3, 3)
 	probeControls(t, prefix, held, next, reader, setup, cleanup)
-	published(empty, 0)
-	published(held, 2)
-	published(next, 3)
-	counters(3, 3)
 
-	for _, id := range []string{empty, held, next} {
-		probeDelete(t, cleanup, key(id), 204, "")
-		probeGet(t, reader, probeBucket, key(id), "", 404, "NoSuchKey")
+	// A 202 response is an upper bound on when the hold started. Wait
+	// only for the remaining hold interval before the normal GET poll.
+	select {
+	case <-ctx.Done():
+		t.Fatal("hold observation canceled")
+	case <-time.After(time.Until(expiry)):
 	}
-	stable() // A status read must not republish the removed object.
+	api.poll(t, expiring, fields{"id": expiring, "status": "FAILED"})
+	conflict(expiring)
+	for _, id := range []string{expiring, failed} {
+		status(id, fields{"id": id, "status": "FAILED"})
+		probeGet(t, reader, probeBucket, key(id), "", 404, "NoSuchKey")
+		attempts(id, 0)
+	}
+	counters(3, 3)
+	for _, job := range []struct {
+		id    string
+		count int
+	}{{empty, 0}, {held, heldCount}, {next, nextCount}} {
+		published(job.id, job.count)
+		probeDelete(t, cleanup, key(job.id), 204, "")
+		// A status read must not republish the removed object.
+		status(job.id, complete(job.id, job.count))
+		probeGet(t, reader, probeBucket, key(job.id), "", 404, "NoSuchKey")
+		attempts(job.id, 1)
+	}
 	counters(3, 0)
 }
 

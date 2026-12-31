@@ -206,9 +206,9 @@ func probePut(t *testing.T, client *s3.Client, key, body string, condition *stri
 	}
 }
 
-func probeGet(t *testing.T, client *s3.Client, bucket, key, want string, status int, code string) http.Header {
+func probeGet(t *testing.T, client *s3.Client, bucket, key, want string, status int, code string, opts ...func(*s3.Options)) http.Header {
 	t.Helper()
-	got, headers := readObject(t, client, bucket, key, status, code)
+	got, headers := readObject(t, client, bucket, key, status, code, opts...)
 	if code == "" && (got.body != want || got.mediaType != "application/json" ||
 		!maps.Equal(got.metadata, map[string]string{"report-version": "1", "report-id": "probe"})) {
 		t.Fatal("unexpected probe bytes or metadata")
@@ -218,11 +218,11 @@ func probeGet(t *testing.T, client *s3.Client, bucket, key, want string, status 
 
 // Read all evidence from the same response. Never treat an incomplete
 // transfer as a successfully retrieved negative control.
-func readObject(t *testing.T, client *s3.Client, bucket, key string, status int, code string) (reportObject, http.Header) {
+func readObject(t *testing.T, client *s3.Client, bucket, key string, status int, code string, opts ...func(*s3.Options)) (reportObject, http.Header) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), probeDeadline)
 	defer cancel()
-	out, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	out, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}, opts...)
 	if err != nil {
 		if out != nil && out.Body != nil {
 			_ = out.Body.Close()

@@ -27,6 +27,8 @@ type store struct {
 	mu             sync.Mutex
 	objects        map[string]object
 	writerAttempts int
+	reportAttempts map[string]int
+	overflow       bool
 }
 
 // Error responses contain only fixture constants, never client data.
@@ -37,6 +39,26 @@ func reject(w http.ResponseWriter, status int, code string) {
 }
 
 var controlKey = regexp.MustCompile(`^controls/[a-z-]+/reports/[A-Za-z0-9_-]{1,64}\.json$`)
+var reportID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// Count authenticated PUTs before authorization and preconditions, including
+// retries with rejected conditions. Deleting an object does not erase evidence.
+func (s *store) countAttempt(bucket, key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.writerAttempts++
+	name, scoped := strings.CutPrefix(key, s.prefix+"reports/")
+	id, json := strings.CutSuffix(name, ".json")
+	if bucket != "playground-reports" || !scoped || !json || !reportID.MatchString(id) {
+		return
+	}
+	if _, known := s.reportAttempts[id]; !known && len(s.reportAttempts) >= maxObjects {
+		// Bound memory even across deletes. Never report a false zero.
+		s.overflow = true
+		return
+	}
+	s.reportAttempts[id]++
+}
 
 func (s *store) allowed(role, method, key string) bool {
 	if key == "protected/sentinel" {
@@ -70,15 +92,11 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role := s.identity(r, body)
-	// Count authenticated attempts before authorization and preconditions,
-	// so a denied retry cannot look like a single successful publication.
+	bucket, key, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	if role == "report-writer" && r.Method == "PUT" {
-		s.mu.Lock()
-		s.writerAttempts++
-		s.mu.Unlock()
+		s.countAttempt(bucket, key)
 	}
 	operation := map[string]string{"PUT": "PutObject", "GET": "GetObject", "DELETE": "DeleteObject"}[r.Method]
-	bucket, key, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	if role == "" || operation == "" || !ok || (r.URL.RawQuery != "" && r.URL.RawQuery != "x-id="+operation) ||
 		r.URL.RawPath != "" || r.Header.Get("X-Amz-Copy-Source") != "" || (r.Method != "PUT" && len(body) != 0) {
 		reject(w, 403, "AccessDenied")
@@ -93,6 +111,12 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reject(w, 403, "AccessDenied")
 			return
 		}
+	}
+	ids := r.Header.Values("X-Fixture-Report-Id")
+	if len(ids) > 0 && (role != "report-setup" || key != "protected/sentinel" || r.Method != "GET" ||
+		len(ids) != 1 || !reportID.MatchString(ids[0])) {
+		reject(w, 403, "AccessDenied")
+		return
 	}
 	if !s.allowed(role, r.Method, key) {
 		reject(w, 403, "AccessDenied")
@@ -135,9 +159,16 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "GET":
 		s.mu.Lock()
 		obj, found := s.objects[key]
-		// Only the setup identity can read the sentinel. Expose aggregate
-		// fixture evidence without granting list or report-read permission.
+		// Expose evidence without granting list or report-read permission.
 		if found && role == "report-setup" {
+			if len(ids) == 1 {
+				if s.overflow {
+					s.mu.Unlock()
+					reject(w, 503, "SlowDown")
+					return
+				}
+				w.Header().Set("X-Fixture-Report-Attempts", strconv.Itoa(s.reportAttempts[ids[0]]))
+			}
 			owned := 0
 			for name := range s.objects {
 				if strings.HasPrefix(name, s.prefix) {
