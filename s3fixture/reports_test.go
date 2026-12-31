@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
@@ -146,11 +147,13 @@ func probeReports(t *testing.T, project, prefix, protected string, reader, setup
 	complete := func(id string, count int) fields {
 		return fields{"id": id, "status": "COMPLETED", "count": json.Number(strconv.Itoa(count))}
 	}
-	published := func(id string, count int) {
+	published := func(id string, count int) reportObject {
 		t.Helper()
-		// Expected bytes come only from the submission ID and known payments.
-		want := fmt.Sprintf(`{"id":"%s","status":"COMPLETED","count":%d}`, id, count)
-		checkObject(t, reader, probeBucket, key(id), want, id, 200, "")
+		got, _ := readObject(t, reader, probeBucket, key(id), 200, "")
+		if diff := compareReport(got, id, count); diff != (differences{}) {
+			t.Fatalf("report differs from submission snapshot: %+v", diff)
+		}
+		return got
 	}
 
 	counters(0, 0)
@@ -200,7 +203,16 @@ func probeReports(t *testing.T, project, prefix, protected string, reader, setup
 		}
 	}
 	stable()
+	original := published(held, 2)
+	// The held object is valid but must not satisfy another submission.
+	if diff := compareReport(original, next, 3); !diff.fields || !diff.metadata || !diff.bytes || !diff.digest {
+		t.Fatal("accepted evidence from a different report")
+	}
+	counters(3, 3)
+	probeControls(t, prefix, held, next, reader, setup, cleanup)
+	published(empty, 0)
 	published(held, 2)
+	published(next, 3)
 	counters(3, 3)
 
 	for _, id := range []string{empty, held, next} {
@@ -209,4 +221,58 @@ func probeReports(t *testing.T, project, prefix, protected string, reader, setup
 	}
 	stable() // A status read must not republish the removed object.
 	counters(3, 0)
+}
+
+// Only setup creates the disposable copies. Use the held submission ID in
+// every key and vary a single input at a time, leaving published keys alone.
+func probeControls(t *testing.T, prefix, held, other string, reader, setup, cleanup *s3.Client) {
+	changedBody := differences{digest: true, bytes: true, fields: true}
+	for _, tc := range []struct {
+		name   string
+		change func(*reportObject)
+		want   differences
+	}{
+		{"valid", func(*reportObject) {}, differences{}},
+		{"reordered", func(r *reportObject) {
+			r.body = fmt.Sprintf(`{"id":"%s","count":2,"status":"COMPLETED"}`, held)
+		}, differences{digest: true, bytes: true}},
+		{"stale-id", func(r *reportObject) {
+			r.body = expectedReport(other, 2).body
+		}, differences{length: len(held) != len(other), digest: true, bytes: true, fields: true}},
+		{"wrong-count", func(r *reportObject) { r.body = expectedReport(held, 3).body }, changedBody},
+		{"truncated", func(r *reportObject) {
+			r.body = strings.TrimSuffix(r.body, "}")
+		}, differences{length: true, digest: true, bytes: true, fields: true}},
+		{"content-type", func(r *reportObject) { r.mediaType = "text/plain" }, differences{mediaType: true}},
+		{"missing-metadata", func(r *reportObject) { delete(r.metadata, "report-version") }, differences{metadata: true}},
+		{"changed-metadata", func(r *reportObject) { r.metadata["report-id"] = other }, differences{metadata: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := prefix + "controls/" + tc.name + "/reports/" + held + ".json"
+			sample := expectedReport(held, 2)
+			tc.change(&sample)
+			probeGet(t, reader, probeBucket, key, "", 404, "NoSuchKey")
+			// Reserve the key before dispatch. A lost reply can still leave an
+			// object. Deferred cleanup uses its own per-request deadlines.
+			defer func() {
+				probeDelete(t, cleanup, key, 204, "")
+				probeGet(t, reader, probeBucket, key, "", 404, "NoSuchKey")
+			}()
+			ctx, cancel := context.WithTimeout(t.Context(), probeDeadline)
+			defer cancel()
+			out, err := setup.PutObject(ctx, &s3.PutObjectInput{
+				Bucket: aws.String(probeBucket), Key: aws.String(key), Body: strings.NewReader(sample.body),
+				IfNoneMatch: aws.String("*"), ContentType: aws.String(sample.mediaType), Metadata: sample.metadata,
+			})
+			probeError(t, err, 200, "")
+			probeStatus(t, out.ResultMetadata, 200)
+			got, _ := readObject(t, reader, probeBucket, key, 200, "")
+			if got.body != sample.body || got.mediaType != sample.mediaType || !maps.Equal(got.metadata, sample.metadata) {
+				t.Fatal("fixture did not preserve the control")
+			}
+			if diff := compareReport(got, held, 2); diff != tc.want {
+				t.Fatalf("unexpected integrity result: %+v", diff)
+			}
+		})
+	}
 }

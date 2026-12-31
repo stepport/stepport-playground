@@ -66,6 +66,12 @@ func signedRequest(t *testing.T, method, path, body string, headers http.Header,
 	if path == "/playground-reports/protected/sentinel" {
 		role = "setup"
 	}
+	signAs(t, req, role, body, region, when)
+	return req
+}
+
+func signAs(t *testing.T, req *http.Request, role, body, region string, when time.Time) {
+	t.Helper()
 	secret := fixtureSettings()["PLAYGROUND_S3_"+strings.ToUpper(role)+"_SECRET"]
 	creds := aws.Credentials{AccessKeyID: "report-" + role, SecretAccessKey: secret}
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
@@ -74,7 +80,6 @@ func signedRequest(t *testing.T, method, path, body string, headers http.Header,
 		func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true }); err != nil {
 		t.Fatal("could not sign synthetic request")
 	}
-	return req
 }
 
 func checkStore(t *testing.T, s *store, req *http.Request, status int, code string) *httptest.ResponseRecorder {
@@ -177,6 +182,56 @@ func TestFixtureEvidenceIsLimitedToSetup(t *testing.T) {
 	check(send("GET", sentinel, 200), "3", "1")
 	check(send("DELETE", report, 204), "", "")
 	check(send("GET", sentinel, 200), "3", "0")
+}
+
+func TestControlPermissions(t *testing.T) {
+	s := testStore()
+	root := "/playground-reports/" + s.prefix
+	control := root + "controls/stale-id/reports/a_2-J.json"
+	send := func(role, method, path, body string, conditional bool, status int, code string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
+		if conditional {
+			req.Header.Set("If-None-Match", "*")
+		}
+		signAs(t, req, role, body, "us-east-1", time.Now())
+		return checkStore(t, s, req, status, code)
+	}
+
+	for _, path := range []string{
+		root + "reports/id.json", root + "controls/a/id.json", root + "controls//reports/id.json",
+		root + "controls/A/reports/id.json", root + "controls/a1/reports/id.json",
+		root + "controls/a/other/reports/id.json", root + "controls/a/reports/.json",
+		root + "controls/a/reports/i.d.json", root + "controls/a/reports/id.json/extra",
+		root + "controls/a/reports/" + strings.Repeat("z", 65) + ".json",
+		"/playground-reports/runs/" + strings.Repeat("0", 32) + "/controls/a/reports/id.json",
+	} {
+		send("setup", "PUT", path, "", true, 403, "AccessDenied")
+	}
+	send("setup", "PUT", control, "", false, 403, "AccessDenied")
+	for _, id := range []string{"a", strings.Repeat("z", 64)} {
+		path := root + "controls/a/reports/" + id + ".json"
+		send("setup", "PUT", path, "", true, 200, "")
+		send("cleanup", "DELETE", path, "", false, 204, "")
+	}
+	send("setup", "PUT", control, "first", true, 200, "")
+	send("setup", "PUT", control, "second", true, 412, "PreconditionFailed")
+	send("setup", "GET", control, "", false, 403, "AccessDenied")
+	send("setup", "DELETE", control, "", false, 403, "AccessDenied")
+	const sentinel = "/playground-reports/protected/sentinel"
+	send("setup", "PUT", sentinel, "", true, 200, "")
+	h := send("setup", "GET", sentinel, "", false, 200, "").Header()
+	if h.Get("X-Fixture-Writer-Attempts") != "0" || h.Get("X-Fixture-Objects") != "1" {
+		t.Fatal("setup controls must only affect the owned object count")
+	}
+	for _, role := range []string{"reader", "writer", "cleanup"} {
+		send(role, "PUT", control, "", true, 403, "AccessDenied")
+	}
+	if send("reader", "GET", control, "", false, 200, "").Body.String() != "first" {
+		t.Fatal("original control was replaced")
+	}
+	send("cleanup", "DELETE", control, "", false, 204, "")
+	send("reader", "GET", control, "", false, 404, "NoSuchKey")
 }
 
 func TestConditionalWritesHaveOneWinner(t *testing.T) {

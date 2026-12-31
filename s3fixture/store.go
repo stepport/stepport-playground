@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,15 +36,19 @@ func reject(w http.ResponseWriter, status int, code string) {
 	fmt.Fprintf(w, "<Error><Code>%s</Code><Message>Fixture request rejected</Message></Error>", code)
 }
 
+var controlKey = regexp.MustCompile(`^controls/[a-z-]+/reports/[A-Za-z0-9_-]{1,64}\.json$`)
+
 func (s *store) allowed(role, method, key string) bool {
-	if role == "report-setup" {
-		return key == "protected/sentinel" && (method == "GET" || method == "PUT")
+	if key == "protected/sentinel" {
+		return role == "report-setup" && (method == "GET" || method == "PUT")
 	}
 	name, ok := strings.CutPrefix(key, s.prefix)
 	if !ok || name == "" {
 		return false
 	}
 	switch role {
+	case "report-setup":
+		return method == "PUT" && controlKey.MatchString(name)
 	case "report-writer":
 		return method == "PUT" && strings.HasPrefix(name, "reports/") && name != "reports/"
 	case "report-reader":
