@@ -26,9 +26,38 @@ comando duas vezes com projetos novos. O ambiente padrão permanece intacto.
 
 Antes que o [cliente de teste](../../s3fixture/probe_test.go) faça as
 requisições assinadas ao S3, o script exige que `GET /health` retorne 204
-na simulação e 200 no Playground. O Playground valida as configurações
-ao iniciar. A [publicação de relatórios](s3.md#overview) ainda é uma proposta,
-portanto criar um relatório via HTTP não grava um objeto.
+na simulação e 200 no Playground. O serviço valida a configuração ao iniciar.
+
+<a id="publication"></a>
+## Confira a contagem do momento da solicitação
+
+Em cada projeto, o [cliente HTTP](../../s3fixture/reports_test.go) solicita
+um relatório sem pagamentos, retém outro após dois pagamentos e solicita um
+terceiro relatório bem-sucedido após três pagamentos. Guarde o ID e o
+`Location` relativo de cada 202. Consulte o estado somente com GET. Libere
+o relatório retido uma vez, depois do terceiro pagamento. O teste verifica
+separadamente que a repetição do PUT retorna 409 sem gravar de novo.
+
+Espere as contagens **0, 2 e 3**. Para cada tarefa com estado `COMPLETED`,
+use a identidade de leitura para buscar `<prefix>reports/{id}.json`
+diretamente. Compare o ID original, os [bytes exatos e os metadados](s3.md#object)
+com os dados do momento da solicitação. A chave retida deve continuar ausente
+antes e depois do terceiro pagamento, até a liberação. Um modo inválido retorna
+400 sem criar tarefa. O modo `mode=fail` termina em `FAILED` sem contagem nem objeto.
+
+Cada tarefa elegível faz uma única gravação condicional com prazo de 500 ms.
+O serviço mantém a tarefa pendente enquanto aguarda a confirmação e permite
+consultar o estado nesse intervalo. O encerramento cancela gravações em curso.
+Se a resposta se perder, pode existir um objeto mesmo que a tarefa falhe.
+[Confira a chave](s3.md#outcomes) antes de concluir o que ocorreu. Nunca
+repita a gravação para resolver a dúvida.
+
+O script verifica exatamente três consultas ao cliente e três chamadas ao
+banco em cada projeto. Somente a identidade de preparação pode ler os headers
+`X-Fixture-Writer-Attempts` e `X-Fixture-Objects` da simulação na sentinela
+protegida. Antes dos testes separados de permissão, espere três tentativas
+de gravação, três objetos e depois zero objetos após a limpeza. Esses
+contadores são evidências do teste local e ficam fora do contrato da API da AWS.
 
 <a id="configuration"></a>
 ## Confira a configuração de inicialização

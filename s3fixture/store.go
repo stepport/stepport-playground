@@ -21,10 +21,11 @@ type object struct {
 }
 
 type store struct {
-	prefix  string
-	secrets map[string]string
-	mu      sync.Mutex
-	objects map[string]object
+	prefix         string
+	secrets        map[string]string
+	mu             sync.Mutex
+	objects        map[string]object
+	writerAttempts int
 }
 
 // Error responses contain only fixture constants, never client data.
@@ -64,6 +65,13 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role := s.identity(r, body)
+	// Count authenticated attempts before authorization and preconditions,
+	// so a denied retry cannot look like a single successful publication.
+	if role == "report-writer" && r.Method == "PUT" {
+		s.mu.Lock()
+		s.writerAttempts++
+		s.mu.Unlock()
+	}
 	operation := map[string]string{"PUT": "PutObject", "GET": "GetObject", "DELETE": "DeleteObject"}[r.Method]
 	bucket, key, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	if role == "" || operation == "" || !ok || (r.URL.RawQuery != "" && r.URL.RawQuery != "x-id="+operation) ||
@@ -122,6 +130,18 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "GET":
 		s.mu.Lock()
 		obj, found := s.objects[key]
+		// Only the setup identity can read the sentinel. Expose aggregate
+		// fixture evidence without granting list or report-read permission.
+		if found && role == "report-setup" {
+			owned := 0
+			for name := range s.objects {
+				if strings.HasPrefix(name, s.prefix) {
+					owned++
+				}
+			}
+			w.Header().Set("X-Fixture-Writer-Attempts", strconv.Itoa(s.writerAttempts))
+			w.Header().Set("X-Fixture-Objects", strconv.Itoa(owned))
+		}
 		s.mu.Unlock()
 		if !found {
 			reject(w, 404, "NoSuchKey")

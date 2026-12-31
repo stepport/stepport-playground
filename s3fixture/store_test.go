@@ -63,6 +63,9 @@ func signedRequest(t *testing.T, method, path, body string, headers http.Header,
 		}
 	}
 	role := map[string]string{"GET": "reader", "PUT": "writer", "DELETE": "cleanup"}[method]
+	if path == "/playground-reports/protected/sentinel" {
+		role = "setup"
+	}
 	secret := fixtureSettings()["PLAYGROUND_S3_"+strings.ToUpper(role)+"_SECRET"]
 	creds := aws.Credentials{AccessKeyID: "report-" + role, SecretAccessKey: secret}
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
@@ -148,6 +151,32 @@ func TestStoreRequestLimits(t *testing.T) {
 	send("PUT", "extra", "", nil, 503, "SlowDown")
 	send("DELETE", "a", "", nil, 204, "")
 	send("PUT", "extra", "", nil, 200, "")
+}
+
+func TestFixtureEvidenceIsLimitedToSetup(t *testing.T) {
+	s := testStore()
+	const sentinel = "/playground-reports/protected/sentinel"
+	const report = testPath + "report.json"
+	send := func(method, path string, status int) http.Header {
+		t.Helper()
+		req := signedRequest(t, method, path, "", nil, "us-east-1", time.Now())
+		return checkStore(t, s, req, status, "").Header()
+	}
+	check := func(h http.Header, attempts, objects string) {
+		t.Helper()
+		if h.Get("X-Fixture-Writer-Attempts") != attempts || h.Get("X-Fixture-Objects") != objects {
+			t.Fatal("unexpected or exposed fixture counters")
+		}
+	}
+	send("PUT", sentinel, 200)
+	check(send("GET", sentinel, 200), "0", "0")
+	check(send("PUT", report, 200), "", "")
+	check(send("PUT", report, 412), "", "")
+	check(send("PUT", "/playground-reports/foreign", 403), "", "")
+	check(send("GET", report, 200), "", "")
+	check(send("GET", sentinel, 200), "3", "1")
+	check(send("DELETE", report, 204), "", "")
+	check(send("GET", sentinel, 200), "3", "0")
 }
 
 func TestConditionalWritesHaveOneWinner(t *testing.T) {

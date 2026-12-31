@@ -1,6 +1,7 @@
 """Exercise signed S3 requests against two disposable Playground projects."""
 
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ import time
 from urllib.request import Request
 
 from compose_checks import check_removed
-from smoke import checked_open, smoke_opener
+from smoke import CUSTOMER, Call, check_history, checked_open, smoke_opener, unique_fields
 
 
 ROLES = ("WRITER", "READER", "SETUP", "CLEANUP")
@@ -117,7 +118,21 @@ def endpoint(compose, service, port):
     return "http://" + address
 
 
-def start(compose, env, label):
+def check_calls(compose, project, amounts):
+    # Check both unfiltered journals, including any calls made by reports.
+    expected = {"customer": [], "bank": []}
+    for amount in amounts:
+        trace = f"s3-{project}-{amount}"
+        body = {"customerId": CUSTOMER, "amount": amount, "currency": "BRL"}
+        expected["customer"].append(Call("GET", "/customers/" + CUSTOMER, 200, trace))
+        expected["bank"].append(Call("POST", "/authorizations", 200, trace, body))
+    for name, calls in expected.items():
+        request = Request(endpoint(compose, name, "8080") + "/__admin/requests")
+        with checked_open(smoke_opener(), request, 200, "Check dependency calls") as response:
+            check_history(name, json.load(response, object_pairs_hook=unique_fields), calls)
+
+
+def start(compose, env, project):
     compose("up", "--build", "--wait", "--wait-timeout", "120", timeout=420)
     wait_for_fixture(compose, 5)
     s3 = endpoint(compose, "s3", "9000")
@@ -125,7 +140,10 @@ def start(compose, env, label):
     for base, status in ((s3, 204), (playground, 200)):
         with checked_open(smoke_opener(), Request(base + "/health"), status, "Check readiness", timeout=0.5):
             pass
-    settings = {label + "ENDPOINT": s3, label + "PREFIX": env["PLAYGROUND_S3_PREFIX"]}
+    check_calls(compose, project, ())
+    label = project + "_"
+    settings = {label + "ENDPOINT": s3, label + "PREFIX": env["PLAYGROUND_S3_PREFIX"],
+                label + "HTTP": playground, label + "TOKEN": env["PLAYGROUND_TOKEN"]}
     for role in ROLES:
         settings[label + role + "_SECRET"] = env[f"PLAYGROUND_S3_{role}_SECRET"]
     return settings
@@ -139,8 +157,8 @@ def check_profile(probe, settings):
         raise RuntimeError("S3 probe exceeded its deadline") from None
     if result.returncode or "--- PASS: TestProfile " not in result.stdout:
         # Retain source locations only. Never forward SDK or test diagnostics.
-        lines = re.findall(r"probe_test\.go:([0-9]+):", result.stdout)
-        raise RuntimeError("S3 profile check failed at probe_test.go lines " + ", ".join(lines))
+        lines = re.findall(r"(?:probe|reports)_test\.go:[0-9]+(?=:)", result.stdout)
+        raise RuntimeError("S3 profile check failed at " + ", ".join(lines))
 
 
 def main():
@@ -152,9 +170,12 @@ def main():
                             "-o", probe, "."], cwd="s3fixture", check=True, timeout=240)
             startup_controls()
             with project() as first, project() as second:
-                settings = start(*first, "A_") | start(*second, "B_")
+                settings = start(*first, "A") | start(*second, "B")
                 check_profile(probe, settings)
-        print("Verified signed S3 operations, isolation, protected objects and cleanup in both projects.")
+                for label, (compose, _) in (("A", first), ("B", second)):
+                    check_calls(compose, label, (1250, 9999, 2000))
+        print("Verified signed S3 operations, report counts 0, 2 and 3, failure, isolation, "
+              "dependency calls and cleanup in both projects.")
     finally:
         signal.signal(signal.SIGTERM, previous)
 

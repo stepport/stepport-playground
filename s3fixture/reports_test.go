@@ -1,0 +1,212 @@
+//go:build s3profile
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+)
+
+const customer = "11111111-1111-4111-8111-111111111111"
+
+type reportAPI struct {
+	client                 *http.Client
+	endpoint, token, trace string
+	ids                    map[string]bool
+}
+
+type fields = map[string]any
+
+// Compare the flat HTTP responses independently of field order. Keep a
+// missing count distinct from null, a decimal fraction or a JSON string.
+func (api reportAPI) send(t *testing.T, ctx context.Context, method, path string, status, amount int) fields {
+	t.Helper()
+	trace, data := api.trace, ""
+	if amount != 0 {
+		trace += "-" + strconv.Itoa(amount)
+		data = fmt.Sprintf(`{"customerId":"%s","amount":%d,"currency":"BRL"}`, customer, amount)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, api.endpoint+path, strings.NewReader(data))
+	if err != nil {
+		t.Fatal("invalid request")
+	}
+	req.Header.Set("Authorization", "Bearer "+api.token)
+	req.Header.Set("X-Correlation-ID", trace)
+	if data != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := api.client.Do(req)
+	if err != nil {
+		t.Fatal("Playground request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != status || resp.Header.Get("X-Correlation-ID") != trace {
+		t.Fatalf("expected HTTP %d with correlation ID, got HTTP %d", status, resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	if err != nil || len(body) > 4096 {
+		t.Fatal("invalid Playground response size")
+	}
+	if status == 204 {
+		if len(body) != 0 {
+			t.Fatal("expected empty release response")
+		}
+		return nil
+	}
+	d := json.NewDecoder(bytes.NewReader(body))
+	d.UseNumber()
+	var result fields
+	if resp.Header.Get("Content-Type") != "application/json" || d.Decode(&result) != nil ||
+		result == nil || d.Decode(new(any)) != io.EOF {
+		t.Fatal("expected a single JSON object")
+	}
+	if status == 202 || status == 201 {
+		id, _ := result["id"].(string)
+		locations := resp.Header.Values("Location")
+		collection, _, _ := strings.Cut(path, "?")
+		valid, _ := regexp.MatchString(`^[A-Za-z0-9_-]{1,64}$`, id)
+		if !valid || api.ids[id] || len(locations) != 1 || locations[0] != collection+"/"+id {
+			t.Fatal("expected a new ID and matching relative Location")
+		}
+		api.ids[id] = true
+	} else if status == 400 && len(resp.Header.Values("Location")) != 0 {
+		t.Fatal("unexpected Location for invalid submission")
+	}
+	return result
+}
+
+func (api reportAPI) submit(t *testing.T, mode string) string {
+	t.Helper()
+	result := api.send(t, t.Context(), "POST", "/reports"+mode, 202, 0)
+	id := result["id"].(string)
+	if !maps.Equal(result, fields{"id": id, "status": "PENDING"}) {
+		t.Fatal("invalid report submission")
+	}
+	return id
+}
+
+func (api reportAPI) poll(t *testing.T, id string, want fields) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for {
+		result := api.send(t, ctx, "GET", "/reports/"+id, 200, 0)
+		if ctx.Err() != nil {
+			t.Fatal("report status deadline exceeded")
+		}
+		if maps.Equal(result, want) {
+			return
+		}
+		if !maps.Equal(result, fields{"id": id, "status": "PENDING"}) {
+			t.Fatal("unexpected report status or count")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func probeReports(t *testing.T, project, prefix, protected string, reader, setup, cleanup *s3.Client) {
+	endpoint := os.Getenv(project + "_HTTP")
+	api := reportAPI{
+		client: localClient(t, endpoint, 5*time.Second), endpoint: endpoint,
+		token: os.Getenv(project + "_TOKEN"), trace: "s3-" + project, ids: make(map[string]bool),
+	}
+	ctx := t.Context()
+	counters := func(attempts, owned int) {
+		t.Helper()
+		h := probeGet(t, setup, probeBucket, "protected/sentinel", protected, 200, "")
+		if h.Get("X-Fixture-Writer-Attempts") != strconv.Itoa(attempts) || h.Get("X-Fixture-Objects") != strconv.Itoa(owned) {
+			t.Fatal("unexpected writer attempt or object count")
+		}
+	}
+	seed := func(amount int, decision string) {
+		t.Helper()
+		got := api.send(t, ctx, "POST", "/payments", 201, amount)
+		want := fields{
+			"id": got["id"], "customerId": customer, "amount": json.Number(strconv.Itoa(amount)),
+			"currency": "BRL", "status": decision,
+		}
+		if !maps.Equal(got, want) {
+			t.Fatal("unexpected payment decision")
+		}
+	}
+	key := func(id string) string { return prefix + "reports/" + id + ".json" }
+	complete := func(id string, count int) fields {
+		return fields{"id": id, "status": "COMPLETED", "count": json.Number(strconv.Itoa(count))}
+	}
+	published := func(id string, count int) {
+		t.Helper()
+		// Expected bytes come only from the submission ID and known payments.
+		want := fmt.Sprintf(`{"id":"%s","status":"COMPLETED","count":%d}`, id, count)
+		checkObject(t, reader, probeBucket, key(id), want, id, 200, "")
+	}
+
+	counters(0, 0)
+	empty := api.submit(t, "")
+	api.poll(t, empty, complete(empty, 0))
+	published(empty, 0)
+	counters(1, 1)
+
+	seed(1250, "AUTHORIZED")
+	seed(9999, "DECLINED")
+	held := api.submit(t, "?mode=hold")
+	path := "/reports/" + held
+	pending := func() {
+		t.Helper()
+		if !maps.Equal(api.send(t, ctx, "GET", path, 200, 0), fields{"id": held, "status": "PENDING"}) {
+			t.Fatal("report did not stay pending")
+		}
+		probeGet(t, reader, probeBucket, key(held), "", 404, "NoSuchKey")
+	}
+	pending()
+	seed(2000, "AUTHORIZED")
+	pending()
+	counters(1, 1)
+	api.send(t, ctx, "PUT", path, 204, 0)
+	api.poll(t, held, complete(held, 2))
+	published(held, 2)
+	if !maps.Equal(api.send(t, ctx, "PUT", path, 409, 0), fields{"code": "REPORT_NOT_PENDING"}) {
+		t.Fatal("expected release conflict")
+	}
+	counters(2, 2)
+
+	if !maps.Equal(api.send(t, ctx, "POST", "/reports?mode=invalid", 400, 0), fields{"code": "INVALID_REQUEST"}) {
+		t.Fatal("invalid submission accepted")
+	}
+	failed := api.submit(t, "?mode=fail")
+	api.poll(t, failed, fields{"id": failed, "status": "FAILED"})
+	probeGet(t, reader, probeBucket, key(failed), "", 404, "NoSuchKey")
+	counters(2, 2)
+
+	next := api.submit(t, "")
+	api.poll(t, next, complete(next, 3))
+	published(next, 3)
+	stable := func() {
+		t.Helper()
+		if !maps.Equal(api.send(t, ctx, "GET", path, 200, 0), complete(held, 2)) {
+			t.Fatal("completed report changed")
+		}
+	}
+	stable()
+	published(held, 2)
+	counters(3, 3)
+
+	for _, id := range []string{empty, held, next} {
+		probeDelete(t, cleanup, key(id), 204, "")
+		probeGet(t, reader, probeBucket, key(id), "", 404, "NoSuchKey")
+	}
+	stable() // A status read must not republish the removed object.
+	counters(3, 0)
+}

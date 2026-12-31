@@ -19,9 +19,9 @@ Run the [isolated RabbitMQ profile](rabbitmq-run.md#overview) for
 [redelivery and rejection](rabbitmq.md#failure).
 The [current HTTP checks](rabbitmq.md#baseline) run without a broker.
 
-Run the [isolated S3 checks](s3-run.md#overview) to verify access to a
-local simulation. Report publication is still [proposed](s3.md#overview).
-You can review the [object examples](s3.md#object) offline.
+Run the [isolated S3 checks](s3-run.md#overview) to submit a report over
+HTTP and read the [published object](s3.md#object) independently. The
+local simulation needs no AWS account. The default stack makes no S3 calls.
 
 Try [live progress, exports, binary receipts and uploads](streams.md#overview).
 Check [validators, negotiation, pagination and reports](semantics.md#overview).

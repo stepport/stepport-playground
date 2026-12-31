@@ -96,16 +96,20 @@ O serviço omite Retry-After. GET retorna 200 para tarefas conhecidas e
 não altera o progresso. Interromper a consulta mantém a tarefa ativa.
 IDs desconhecidos retornam 404 `REPORT_NOT_FOUND`.
 
-- `mode=complete` (padrão) publica `COMPLETED` após 150 ms com a quantidade
-  de pagamentos no momento da submissão. `mode=fail` publica `FAILED`.
+- `mode=complete` (padrão) aguarda 150 ms antes de publicar a contagem do
+  momento da submissão. `mode=fail` retorna `FAILED` sem gravar o resultado.
 - `mode=hold` aguarda um único PUT vazio na URL de status. Um 204 confirma
   a liberação. A tarefa publica a contagem do momento da submissão, mesmo
   que outros pagamentos tenham chegado antes da liberação. Outra liberação
   ou uma tarefa automática retorna 409 `REPORT_NOT_PENDING`. Sem liberação,
-  a tarefa falha após seis segundos. Com o [cache opcional no Redis](persistence.md#reports),
-  a tarefa fica pendente até o sucesso ou a falha da gravação. Consulte as
-  [verificações de prazo](persistence.md#report-timing) para entender o
-  cancelamento e o encerramento.
+  a tarefa falha após seis segundos.
+
+Com o [cache no Redis](persistence.md#reports) ou o
+[perfil separado do S3](s3-run.md#publication), a tarefa fica pendente
+durante a gravação. Apenas a confirmação permite retornar `COMPLETED`.
+Tanto `PENDING` quanto `FAILED` omitem a contagem. Consulte os
+[testes de prazo do Redis](persistence.md#report-timing) e os
+[resultados do S3](s3.md#outcomes) para entender o cancelamento e o encerramento.
 
 Execute o cliente do smoke na raiz do repositório. Ele envia um único
 POST e aceita apenas um `Location` relativo que corresponda ao ID do corpo
