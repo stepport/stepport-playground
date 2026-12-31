@@ -59,6 +59,39 @@ protegida. Antes dos testes separados de permissão, espere três tentativas
 de gravação, três objetos e depois zero objetos após a limpeza. Esses
 contadores são evidências do teste local e ficam fora do contrato da API da AWS.
 
+<a id="integrity"></a>
+## Detecte relatórios incorretos
+
+Execute `python3 -B scripts/s3.py` duas vezes na raiz do repositório.
+Em cada projeto novo, o verificador calcula os [bytes esperados](s3.md#object)
+a partir do ID original da solicitação e dos [pagamentos conhecidos](s3.md#snapshot).
+Confere os campos JSON, os bytes exatos, o tamanho, o SHA-256, o tipo de
+conteúdo e os metadados em uma única leitura limitada com `GetObject` por
+comparação. Mesmo um relatório válido deve falhar quando comparado com
+outra solicitação.
+
+A [identidade de preparação](#roles) cria objetos descartáveis em
+`<prefix>controls/<case>/reports/<id>.json` com o ID do relatório retido.
+Uma cópia inalterada com contagem 2 deve passar. Teste cada alteração
+separadamente.
+
+| Caso | Única alteração | Resultado esperado |
+|---|---|---|
+| `reordered` | Troque a ordem dos campos JSON. | Mesmos valores e tamanho, bytes e digest diferentes. |
+| `stale-id` | Use o ID de outra tarefa no corpo. | Relatório incorreto apesar dos metadados corretos. |
+| `wrong-count` | Troque 2 por 3 no corpo. | Contagem incorreta com o mesmo tamanho. |
+| `truncated` | Remova o `}` final. | Corpo menor e JSON incompleto. |
+| `content-type` | Defina `Content-Type` como `text/plain`. | Tipo incorreto apesar dos bytes corretos. |
+| `missing-metadata` | Omita `report-version`. | Falta um metadado obrigatório. |
+| `changed-metadata` | Defina `report-id` com o ID de outra tarefa. | Metadados incorretos apesar dos bytes corretos. |
+
+A identidade de leitura deve obter todos os objetos de controle com sucesso.
+O verificador deve rejeitar os sete objetos alterados. A identidade de
+limpeza remove cada controle separadamente. O verificador confere novamente
+os três relatórios publicados antes da exclusão. Os controles aumentam
+temporariamente a contagem de objetos da execução sem acrescentar tentativas
+de gravação do serviço, consultas ao cliente ou chamadas ao banco.
+
 <a id="configuration"></a>
 ## Confira a configuração de inicialização
 
@@ -96,7 +129,12 @@ com o mesmo formato. A aplicação recebe apenas o segredo de escrita.
 | `report-writer` | `PutObject` com `If-None-Match: *` | Sob `<prefix>reports/` |
 | `report-reader` | `GetObject` | Sob `<prefix>` |
 | `report-cleanup` | `DeleteObject` | Sob `<prefix>` |
-| `report-setup` | `PutObject` com `If-None-Match: *` e `GetObject` | Apenas `protected/sentinel` |
+| `report-setup` | `PutObject` com `If-None-Match: *` e `GetObject` | `protected/sentinel` |
+| `report-setup` | Apenas `PutObject` com `If-None-Match: *` | `<prefix>controls/<case>/reports/<id>.json` |
+
+Os nomes dos controles seguem `[a-z-]+` e os IDs seguem `[A-Za-z0-9_-]{1,64}`.
+A identidade de preparação não pode escrever nas chaves de relatório do
+serviço nem ler os controles. A identidade de escrita não pode criar controles.
 
 Nos dois projetos, a identidade de escrita cria `<prefix>reports/probe.json`.
 Uma segunda gravação nessa chave deve retornar 412. A identidade de leitura

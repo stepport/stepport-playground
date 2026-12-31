@@ -17,6 +17,8 @@ from smoke import CUSTOMER, Call, check_history, checked_open, smoke_opener, uni
 
 
 ROLES = ("WRITER", "READER", "SETUP", "CLEANUP")
+CONTROLS = ("valid", "reordered", "stale-id", "wrong-count", "truncated",
+            "content-type", "missing-metadata", "changed-metadata")
 
 
 def environment():
@@ -155,9 +157,14 @@ def check_profile(probe, settings):
                                 env=settings, text=True, capture_output=True, timeout=50)
     except subprocess.TimeoutExpired:
         raise RuntimeError("S3 probe exceeded its deadline") from None
-    if result.returncode or "--- PASS: TestProfile " not in result.stdout:
+    expected = ["TestProfile"]
+    for project in ("A", "B"):
+        expected.append("TestProfile/" + project)
+        expected.extend(f"TestProfile/{project}/{case}" for case in CONTROLS)
+    passed = re.findall(r"^[ \t]*--- PASS: (\S+) ", result.stdout, re.MULTILINE)
+    if result.returncode or sorted(passed) != sorted(expected):
         # Retain source locations only. Never forward SDK or test diagnostics.
-        lines = re.findall(r"(?:probe|reports)_test\.go:[0-9]+(?=:)", result.stdout)
+        lines = re.findall(r"(?:probe|reports|integrity)_test\.go:[0-9]+(?=:)", result.stdout)
         raise RuntimeError("S3 profile check failed at " + ", ".join(lines))
 
 
@@ -174,7 +181,8 @@ def main():
                 check_profile(probe, settings)
                 for label, (compose, _) in (("A", first), ("B", second)):
                     check_calls(compose, label, (1250, 9999, 2000))
-        print("Verified signed S3 operations, report counts 0, 2 and 3, failure, isolation, "
+        print("Verified signed S3 operations, report counts 0, 2 and 3, integrity and seven negative controls, "
+              "failure, isolation, "
               "dependency calls and cleanup in both projects.")
     finally:
         signal.signal(signal.SIGTERM, previous)

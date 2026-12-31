@@ -4,9 +4,9 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -208,30 +208,49 @@ func probePut(t *testing.T, client *s3.Client, key, body string, condition *stri
 
 func probeGet(t *testing.T, client *s3.Client, bucket, key, want string, status int, code string) http.Header {
 	t.Helper()
-	return checkObject(t, client, bucket, key, want, "probe", status, code)
+	got, headers := readObject(t, client, bucket, key, status, code)
+	if code == "" && (got.body != want || got.mediaType != "application/json" ||
+		!maps.Equal(got.metadata, map[string]string{"report-version": "1", "report-id": "probe"})) {
+		t.Fatal("unexpected probe bytes or metadata")
+	}
+	return headers
 }
 
-func checkObject(t *testing.T, client *s3.Client, bucket, key, want, id string, status int, code string) http.Header {
+// Read all evidence from the same response. Never treat an incomplete
+// transfer as a successfully retrieved negative control.
+func readObject(t *testing.T, client *s3.Client, bucket, key string, status int, code string) (reportObject, http.Header) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), probeDeadline)
 	defer cancel()
 	out, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
-	if err == nil {
-		defer out.Body.Close()
-	}
-	probeError(t, err, status, code)
 	if err != nil {
-		return nil
+		if out != nil && out.Body != nil {
+			_ = out.Body.Close()
+		}
+		if out != nil || ctx.Err() != nil {
+			t.Fatal("indeterminate object read")
+		}
+		probeError(t, err, status, code)
+		return reportObject{}, nil
 	}
+	if out == nil || out.Body == nil {
+		t.Fatal("missing object response")
+	}
+	body, readErr := io.ReadAll(io.LimitReader(out.Body, maxBody+1))
+	closeErr := out.Body.Close()
+	probeError(t, nil, status, code)
 	headers := probeStatus(t, out.ResultMetadata, status)
-	body, err := io.ReadAll(io.LimitReader(out.Body, (64<<10)+1))
-	if err != nil || sha256.Sum256(body) != sha256.Sum256([]byte(want)) || string(body) != want ||
-		out.ContentLength == nil || *out.ContentLength != int64(len(want)) ||
-		aws.ToString(out.ContentType) != "application/json" || len(out.Metadata) != 2 ||
-		out.Metadata["report-version"] != "1" || out.Metadata["report-id"] != id {
-		t.Fatal("unexpected object bytes or metadata")
+	if readErr != nil || closeErr != nil || ctx.Err() != nil || len(body) > maxBody ||
+		out.ContentLength == nil || *out.ContentLength != int64(len(body)) ||
+		out.ContentRange != nil || aws.ToInt32(out.MissingMeta) != 0 || len(headers.Values("Content-Type")) != 1 {
+		t.Fatal("incomplete or ambiguous object response")
 	}
-	return headers
+	for name := range out.Metadata {
+		if len(headers.Values("X-Amz-Meta-"+name)) != 1 {
+			t.Fatal("ambiguous object metadata")
+		}
+	}
+	return reportObject{string(body), aws.ToString(out.ContentType), out.Metadata}, headers
 }
 
 func probeDelete(t *testing.T, client *s3.Client, key string, status int, code string) {

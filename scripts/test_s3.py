@@ -105,7 +105,15 @@ class S3FixtureTest(unittest.TestCase):
             self.assertNotIn("private", str(caught.exception))
             if isinstance(failure, subprocess.CompletedProcess) and failure.returncode:
                 self.assertIn("reports_test.go:12", str(caught.exception))
-        run.side_effect = [subprocess.CompletedProcess([], 0, "--- PASS: TestProfile (0.00s)", "")]
+        passes = ["--- PASS: TestProfile (0.00s)"]
+        for project in ("A", "B"):
+            passes.append(f"    --- PASS: TestProfile/{project} (0.00s)")
+            passes.extend(f"        --- PASS: TestProfile/{project}/{case} (0.00s)" for case in s3.CONTROLS)
+        for invalid in (passes[:1], passes[:-1], passes + passes[-1:], passes[:-1] + passes[2:3]):
+            run.side_effect = [subprocess.CompletedProcess([], 0, "\n".join(invalid), "")]
+            with self.assertRaises(RuntimeError):
+                s3.check_profile("probe", {})
+        run.side_effect = [subprocess.CompletedProcess([], 0, "\n".join(passes), "")]
         s3.check_profile("probe", {"A_PREFIX": "private"})
         self.assertEqual(run.call_args.kwargs["env"], {"A_PREFIX": "private"})
 

@@ -57,6 +57,36 @@ protected sentinel. Before the separate role probes, expect three
 writer attempts, three objects and then zero objects after cleanup.
 These counters are local test evidence, outside the AWS API contract.
 
+<a id="integrity"></a>
+## Detect incorrect reports
+
+Run `python3 -B scripts/s3.py` twice from the repository root. In each
+fresh project the verifier derives the [expected bytes](s3.md#object)
+from the original submission ID and the [known payments](s3.md#snapshot).
+It checks the JSON fields, exact bytes, length, SHA-256, content type and
+metadata together in one bounded `GetObject` per comparison. Even a
+valid report must fail when checked against a different submission.
+
+The [setup identity](#roles) creates disposable objects under
+`<prefix>controls/<case>/reports/<id>.json` with the held report ID.
+An unchanged copy with count 2 must pass. Test each change separately.
+
+| Case | Only change | Expected result |
+|---|---|---|
+| `reordered` | Reorder the JSON fields. | Same values and length, different bytes and digest. |
+| `stale-id` | Put another job's ID in the body. | Wrong report despite correct metadata. |
+| `wrong-count` | Change 2 to 3 in the body. | Wrong snapshot at the same length. |
+| `truncated` | Omit the final `}`. | Shorter body and incomplete JSON. |
+| `content-type` | Set `Content-Type` to `text/plain`. | Wrong type despite correct bytes. |
+| `missing-metadata` | Omit `report-version`. | Required metadata missing. |
+| `changed-metadata` | Set `report-id` to another job's ID. | Wrong metadata despite correct bytes. |
+
+The reader must retrieve every control successfully and the verifier
+must reject all seven changed objects. The cleanup identity removes each
+control separately. The verifier rechecks the three published reports
+before deleting them. Controls temporarily increase the owned object count
+without adding writer attempts, customer lookups or bank calls.
+
 <a id="configuration"></a>
 ## Check startup settings
 
@@ -93,7 +123,12 @@ same format. Only the writer secret reaches the application.
 | `report-writer` | `PutObject` with `If-None-Match: *` | Under `<prefix>reports/` |
 | `report-reader` | `GetObject` | Under `<prefix>` |
 | `report-cleanup` | `DeleteObject` | Under `<prefix>` |
-| `report-setup` | `PutObject` with `If-None-Match: *` and `GetObject` | Only `protected/sentinel` |
+| `report-setup` | `PutObject` with `If-None-Match: *` and `GetObject` | `protected/sentinel` |
+| `report-setup` | Only `PutObject` with `If-None-Match: *` | `<prefix>controls/<case>/reports/<id>.json` |
+
+Control names match `[a-z-]+` and IDs match `[A-Za-z0-9_-]{1,64}`.
+Setup cannot write to the service's report keys or read the controls.
+The writer cannot create controls.
 
 In both projects the writer creates `<prefix>reports/probe.json`. A second
 write to that key must return 412. The reader checks the original bytes,
