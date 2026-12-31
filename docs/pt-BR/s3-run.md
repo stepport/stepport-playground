@@ -85,17 +85,68 @@ contendo o ID original do 202. Espere um único header de resposta
 `X-Fixture-Report-Attempts` para `<prefix>reports/{id}.json`.
 A [simulação local](../../s3fixture/store.go) conta os PUTs autenticados do
 gravador antes de verificar permissões e pré-condições, inclusive repetições
-recusadas. Após 128 IDs de relatório distintos, um ID adicional faz essas
-consultas por chave falharem com 503. Esses headers são evidências do teste
+recusadas. As chaves com falha programada e as tentativas de gravação
+compartilham o limite de 128 IDs de relatório distintos. Novos comandos de
+preparação para outras chaves falham com 503. Se o gravador exceder esse
+limite, as consultas por chave também falham com 503 para evitar contagens
+incorretas. Esses headers são evidências do teste
 local e ficam fora das APIs da AWS e do Playground.
 
 Espere uma tentativa por chave publicada mesmo após GETs repetidos, uma
 liberação em conflito e a exclusão. Consulte o estado após a limpeza.
 A chave deve continuar ausente e a sentinela intacta. Antes dos testes
-separados de permissão, espere que `X-Fixture-Writer-Attempts` totalize
+de falha, espere que `X-Fixture-Writer-Attempts` totalize
 três e que `X-Fixture-Objects` passe de três para zero. O script confere
 nos registros das duas dependências se houve exatamente três consultas
 ao cliente e três chamadas ao banco por projeto.
+
+<a id="faults"></a>
+## Confira o resultado de gravações com falha e verifique a recuperação
+
+Use o [teste de falhas](../../s3fixture/faults_test.go) apenas com a
+simulação local. Os controles exigem uma requisição assinada pela identidade
+de preparação no mesmo projeto. Nunca os envie à AWS. Execute
+`python3 -B scripts/s3.py` duas vezes. Em cada um dos dois projetos
+simultâneos, repita os passos a seguir para cada linha da tabela.
+
+1. Envie um único `POST /reports?mode=hold`. Guarde o ID do 202. Confira
+   `NoSuchKey` e zero tentativas na chave exata do relatório.
+2. Como `report-setup`, envie um único `PutObject` vazio para a sentinela
+   existente em `protected/sentinel` com `If-Match: *`. Inclua na assinatura
+   `X-Fixture-Report-Key: <prefix>reports/{id}.json` e
+   `X-Fixture-Report-Fault` com o modo abaixo. Espere 200. O comando preserva
+   a sentinela protegida. Uma chave que já teve falha programada ou tentativa
+   de gravação retorna 412, mesmo após a exclusão. Prefixo ou segredo de
+   outro projeto retorna 403.
+3. Consulte as [evidências de preparação](#attempts) com o ID original.
+   Espere `X-Fixture-Report-Outcome: armed`, zero tentativas e estado
+   `PENDING` no HTTP. Confirme a ausência de novo, exceto para a cópia da
+   colisão. Libere uma única vez antes de seis segundos. Espere 204 e
+   [consulte com GET](#publication) por até três segundos. As três tarefas
+   devem retornar 200 com o ID original, `FAILED` e sem `count`.
+
+| Modo | Resposta ao gravador | `X-Fixture-Report-Outcome` | Verificação com a identidade de leitura separada |
+|---|---|---|---|
+| `deny` | 403 antes da gravação | `denied` | Espere 404 `NoSuchKey` nesse instante. |
+| `collision` | 412 `PreconditionFailed` | `conflict` | A preparação copia a sentinela do projeto para a chave do relatório. Compare bytes, tamanho, tipo e metadados antes da liberação e após a falha. |
+| `lost-ack` | Conexão encerrada após a gravação, antes dos headers da resposta | `lost-ack` | Verifique o [objeto completo](s3.md#object) com o ID original e a contagem 3. |
+
+O primeiro PUT autenticado do gravador consome o controle. Uma tentativa
+inválida pode deixar `unexpected`, o que faz a verificação falhar. Exija
+uma única tentativa por chave, inclusive após a recuperação. A perda da
+confirmação deixa o resultado incerto para o gravador. Só a leitura
+independente comprova o que está visível. Nunca deduza ausência a partir
+de `FAILED` nem repita a gravação.
+
+Após cada falha, solicite outra tarefa automática. Espere um ID distinto,
+`COMPLETED` e contagem 3 no HTTP e no S3. Antes da limpeza, confira outra
+vez o ID com falha, sua chave original e a contagem total de objetos.
+Nesse momento só podem existir no prefixo o objeto da recuperação e,
+conforme o caso, a cópia da sentinela ou o relatório gravado. Exclua essas
+chaves da execução e confirme a ausência. Antes dos testes de permissão,
+espere nove tentativas de gravação, zero objetos no prefixo e nenhum
+pagamento ou chamada adicional às dependências. Os [testes da simulação](../../s3fixture/write_fault_test.go)
+também verificam gravações simultâneas e o uso único dos controles.
 
 <a id="integrity"></a>
 ## Detecte relatórios incorretos
@@ -168,10 +219,11 @@ com o mesmo formato. A aplicação recebe apenas o segredo de escrita.
 | `report-reader` | `GetObject` | Sob `<prefix>` |
 | `report-cleanup` | `DeleteObject` | Sob `<prefix>` |
 | `report-setup` | `PutObject` com `If-None-Match: *` e `GetObject` | `protected/sentinel` |
+| `report-setup` | [Programar uma falha](#faults) com `PutObject` vazio e `If-Match: *` | `protected/sentinel` |
 | `report-setup` | Apenas `PutObject` com `If-None-Match: *` | `<prefix>controls/<case>/reports/<id>.json` |
 
 Os nomes dos controles seguem `[a-z-]+` e os IDs seguem `[A-Za-z0-9_-]{1,64}`.
-A identidade de preparação não pode escrever nas chaves de relatório do
+A identidade de preparação não pode escrever diretamente nas chaves de relatório do
 serviço nem ler os controles. A identidade de escrita não pode criar controles.
 
 Nos dois projetos, a identidade de escrita cria `<prefix>reports/probe.json`.

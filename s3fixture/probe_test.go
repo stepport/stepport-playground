@@ -152,6 +152,10 @@ func TestProfile(t *testing.T) {
 			probeGet(t, reader, "missing-bucket", key, "", 404, "NoSuchBucket")
 			probePut(t, setup, sentinel, protected, nil, 403, "AccessDenied")
 			probePut(t, setup, sentinel, protected, conditional, 200, "")
+			// Neither another run's key nor its secret may arm this project.
+			reportMonitor{setup, protected}.arm(t, otherKey, "deny", 403, "AccessDenied")
+			foreignSetup := probeClient(t, endpoint, "setup", os.Getenv(other+"_SETUP_SECRET"))
+			reportMonitor{foreignSetup, protected}.arm(t, key, "deny", 403, "AccessDenied")
 			// Observe the service before the writer probe adds its own requests.
 			probeReports(t, project, prefix, protected, reader, setup, cleanup)
 			probePut(t, writer, key, report, nil, 403, "AccessDenied")
