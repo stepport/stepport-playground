@@ -68,7 +68,7 @@ func newStore(getenv func(string) string) *store {
 	}
 	return &store{
 		prefix: prefix, secrets: secrets, objects: make(map[string]object),
-		reportAttempts: make(map[string]int),
+		reports: make(map[string]*reportEvidence),
 	}
 }
 

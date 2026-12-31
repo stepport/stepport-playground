@@ -19,7 +19,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 const customer = "11111111-1111-4111-8111-111111111111"
@@ -130,22 +129,14 @@ func probeReports(t *testing.T, project, prefix, protected string, reader, setup
 		token: os.Getenv(project + "_TOKEN"), trace: "s3-" + project, ids: make(map[string]bool),
 	}
 	ctx := t.Context()
+	monitor := reportMonitor{setup, protected}
 	counters := func(attempts, owned int) {
 		t.Helper()
-		h := probeGet(t, setup, probeBucket, "protected/sentinel", protected, 200, "")
-		if h.Get("X-Fixture-Writer-Attempts") != strconv.Itoa(attempts) || h.Get("X-Fixture-Objects") != strconv.Itoa(owned) {
-			t.Fatal("unexpected writer attempt or object count")
-		}
+		monitor.counters(t, attempts, owned)
 	}
 	attempts := func(id string, want int) {
 		t.Helper()
-		h := probeGet(t, setup, probeBucket, "protected/sentinel", protected, 200, "", func(o *s3.Options) {
-			o.APIOptions = append(o.APIOptions, smithyhttp.SetHeaderValue("X-Fixture-Report-Id", id))
-		})
-		values := h.Values("X-Fixture-Report-Attempts")
-		if len(values) != 1 || values[0] != strconv.Itoa(want) {
-			t.Fatalf("expected %d authenticated writes to the report key", want)
-		}
+		monitor.evidence(t, id, want, "")
 	}
 	payments := 0
 	seed := func(amount int, decision string) {
@@ -268,6 +259,8 @@ func probeReports(t *testing.T, project, prefix, protected string, reader, setup
 		attempts(job.id, 1)
 	}
 	counters(3, 0)
+	probeFaults(t, api, monitor, prefix, reader, cleanup, payments)
+	counters(9, 0)
 }
 
 // Only setup creates the disposable copies. Use the held submission ID in

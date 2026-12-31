@@ -79,17 +79,63 @@ Sign its `GetObject` with the optional `X-Fixture-Report-Id` header set
 to the original 202 ID. Expect a single `X-Fixture-Report-Attempts`
 response header for `<prefix>reports/{id}.json`. The [local fixture](../../s3fixture/store.go)
 counts authenticated writer PUTs before checking permissions and
-preconditions, including rejected retries. After 128 distinct report IDs,
-an additional ID makes these per-key checks fail with 503. These headers
+preconditions, including rejected retries. Armed keys and writer attempts
+share a limit of 128 distinct report IDs. Additional setup commands for
+new keys fail with 503. If a writer exceeds that limit, per-key queries
+also fail with 503 to avoid misleading counts. These headers
 are local test evidence outside the AWS and Playground APIs.
 
 Expect one attempt for each published key even after repeated GETs, a
 conflicting release and deletion. Recheck status after cleanup. The key
-must stay absent and the sentinel unchanged. Before the separate role
-probes, expect `X-Fixture-Writer-Attempts` to total three and
+must stay absent and the sentinel unchanged. Before the fault tests,
+expect `X-Fixture-Writer-Attempts` to total three and
 `X-Fixture-Objects` to fall from three to zero. The runner checks both
 dependency journals for exactly three customer lookups and three bank
 calls per project.
+
+<a id="faults"></a>
+## Reconcile failed writes and verify recovery
+
+Use the [fault probe](../../s3fixture/faults_test.go) only with the local
+fixture. Its controls require a signed setup request in the same project.
+Never send them to AWS. Run `python3 -B scripts/s3.py` twice. In each of
+the two concurrent projects, repeat the following for each row.
+
+1. Submit one `POST /reports?mode=hold`. Save the 202 ID. Check
+   `NoSuchKey` and zero attempts at the exact report key.
+2. As `report-setup`, send one empty `PutObject` to the existing
+   `protected/sentinel` with `If-Match: *`. Sign both
+   `X-Fixture-Report-Key: <prefix>reports/{id}.json` and
+   `X-Fixture-Report-Fault` with the mode below. Expect 200. This command
+   leaves the protected sentinel intact. A previously armed or attempted
+   key returns 412, even after deletion. A foreign prefix or secret returns 403.
+3. Query [setup evidence](#attempts) with the original ID. Expect
+   `X-Fixture-Report-Outcome: armed`, zero attempts and HTTP `PENDING`.
+   Confirm absence again, except for the collision copy. Release once
+   before six seconds. Expect 204 and [poll by GET](#publication) for up
+   to three seconds. All three jobs must return 200 with their original
+   ID, `FAILED` and no `count`.
+
+| Mode | Writer response | `X-Fixture-Report-Outcome` | Check with the separate reader |
+|---|---|---|---|
+| `deny` | 403 before storage | `denied` | Expect 404 `NoSuchKey` at this instant. |
+| `collision` | 412 `PreconditionFailed` | `conflict` | Arming copies the project's sentinel to the report key. Compare its bytes, length, type and metadata before release and after failure. |
+| `lost-ack` | Connection closed after commit, before response headers | `lost-ack` | Verify the [complete object](s3.md#object) using the original ID and count 3. |
+
+The first authenticated writer PUT consumes the control. An invalid
+attempt can leave `unexpected`, which fails the check. Require exactly
+one attempt per key, including after recovery. A lost acknowledgement
+leaves the worker uncertain. Only the separate read establishes what
+is visible. Never infer absence from `FAILED` or replay the write.
+
+After each failure, submit a fresh automatic job. Expect a distinct ID,
+`COMPLETED` and count 3 in HTTP and S3. Recheck the failed ID, its original
+key and the aggregate object count before cleanup. At this point only the
+recovery object and any collision copy or committed report may exist in
+the run prefix. Delete those owned keys and confirm absence. Before the
+role checks, expect nine writer attempts, zero owned objects and no extra
+payments or dependency calls. The [fixture tests](../../s3fixture/write_fault_test.go)
+also check concurrent writers and one-shot behavior.
 
 <a id="integrity"></a>
 ## Detect incorrect reports
@@ -158,10 +204,11 @@ same format. Only the writer secret reaches the application.
 | `report-reader` | `GetObject` | Under `<prefix>` |
 | `report-cleanup` | `DeleteObject` | Under `<prefix>` |
 | `report-setup` | `PutObject` with `If-None-Match: *` and `GetObject` | `protected/sentinel` |
+| `report-setup` | [Arm a fault](#faults) with an empty `PutObject` and `If-Match: *` | `protected/sentinel` |
 | `report-setup` | Only `PutObject` with `If-None-Match: *` | `<prefix>controls/<case>/reports/<id>.json` |
 
 Control names match `[a-z-]+` and IDs match `[A-Za-z0-9_-]{1,64}`.
-Setup cannot write to the service's report keys or read the controls.
+Setup cannot directly write to the service's report keys or read the controls.
 The writer cannot create controls.
 
 In both projects the writer creates `<prefix>reports/probe.json`. A second

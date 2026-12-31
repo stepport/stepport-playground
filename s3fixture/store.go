@@ -21,13 +21,18 @@ type object struct {
 	headers http.Header
 }
 
+type reportEvidence struct {
+	attempts       int
+	fault, outcome string
+}
+
 type store struct {
 	prefix         string
 	secrets        map[string]string
 	mu             sync.Mutex
 	objects        map[string]object
 	writerAttempts int
-	reportAttempts map[string]int
+	reports        map[string]*reportEvidence
 	overflow       bool
 }
 
@@ -41,23 +46,88 @@ func reject(w http.ResponseWriter, status int, code string) {
 var controlKey = regexp.MustCompile(`^controls/[a-z-]+/reports/[A-Za-z0-9_-]{1,64}\.json$`)
 var reportID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
+func (s *store) reportKey(key string) bool {
+	name, scoped := strings.CutPrefix(key, s.prefix+"reports/")
+	id, json := strings.CutSuffix(name, ".json")
+	return scoped && json && reportID.MatchString(id)
+}
+
 // Count authenticated PUTs before authorization and preconditions, including
 // retries with rejected conditions. Deleting an object does not erase evidence.
-func (s *store) countAttempt(bucket, key string) {
+func (s *store) countAttempt(bucket, key string) *reportEvidence {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.writerAttempts++
-	name, scoped := strings.CutPrefix(key, s.prefix+"reports/")
-	id, json := strings.CutSuffix(name, ".json")
-	if bucket != "playground-reports" || !scoped || !json || !reportID.MatchString(id) {
-		return
+	if bucket != "playground-reports" || !s.reportKey(key) {
+		return nil
 	}
-	if _, known := s.reportAttempts[id]; !known && len(s.reportAttempts) >= maxObjects {
-		// Bound memory even across deletes. Never report a false zero.
-		s.overflow = true
-		return
+	entry := s.reports[key]
+	if entry == nil {
+		if len(s.reports) >= maxObjects {
+			// Bound memory even across deletes. Never report a false zero.
+			s.overflow = true
+			return nil
+		}
+		entry = &reportEvidence{}
+		s.reports[key] = entry
 	}
-	s.reportAttempts[id]++
+	entry.attempts++
+	// Consume once, even if the first attempt fails validation. Only the
+	// actual write path can confirm which outcome occurred.
+	if entry.attempts == 1 && entry.fault != "" {
+		entry.outcome = "unexpected"
+		return entry
+	}
+	return nil
+}
+
+// A signed setup command selects a fresh, exact key in this store. It
+// cannot supply replacement data or overwrite the protected sentinel.
+func (s *store) arm(target, mode string) (int, string) {
+	if !s.reportKey(target) || (mode != "deny" && mode != "collision" && mode != "lost-ack") {
+		return 403, "AccessDenied"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sentinel, ready := s.objects["protected/sentinel"]
+	if _, exists := s.objects[target]; !ready || exists || s.reports[target] != nil {
+		return 412, "PreconditionFailed"
+	}
+	if s.overflow || len(s.reports) >= maxObjects || len(s.objects) >= maxObjects {
+		return 503, "SlowDown"
+	}
+	if mode == "collision" {
+		// Stored values are immutable. The writer will encounter a real
+		// existing object when it checks its If-None-Match precondition.
+		s.objects[target] = sentinel
+	}
+	s.reports[target] = &reportEvidence{fault: mode, outcome: "armed"}
+	return 200, ""
+}
+
+func (s *store) put(key string, value object, fault *reportEvidence) (int, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if fault != nil && fault.fault == "deny" {
+		fault.outcome = "denied"
+		return 403, "AccessDenied"
+	}
+	if _, exists := s.objects[key]; exists {
+		if fault != nil && fault.fault == "collision" {
+			fault.outcome = "conflict"
+		}
+		return 412, "PreconditionFailed"
+	}
+	if len(s.objects) >= maxObjects {
+		return 503, "SlowDown"
+	}
+	s.objects[key] = value
+	if fault != nil && fault.fault == "lost-ack" {
+		fault.outcome = "lost-ack"
+		// Abort after commit, before net/http can send any response.
+		panic(http.ErrAbortHandler)
+	}
+	return 200, ""
 }
 
 func (s *store) allowed(role, method, key string) bool {
@@ -93,8 +163,9 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	role := s.identity(r, body)
 	bucket, key, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	var fault *reportEvidence
 	if role == "report-writer" && r.Method == "PUT" {
-		s.countAttempt(bucket, key)
+		fault = s.countAttempt(bucket, key)
 	}
 	operation := map[string]string{"PUT": "PutObject", "GET": "GetObject", "DELETE": "DeleteObject"}[r.Method]
 	if role == "" || operation == "" || !ok || (r.URL.RawQuery != "" && r.URL.RawQuery != "x-id="+operation) ||
@@ -122,6 +193,21 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, 403, "AccessDenied")
 		return
 	}
+	targets, modes := r.Header.Values("X-Fixture-Report-Key"), r.Header.Values("X-Fixture-Report-Fault")
+	matches := r.Header.Values("If-Match")
+	if len(targets)+len(modes)+len(matches) != 0 {
+		if role != "report-setup" || key != "protected/sentinel" || r.Method != "PUT" || len(body) != 0 ||
+			len(targets) != 1 || len(modes) != 1 || len(matches) != 1 || matches[0] != "*" || len(r.Header.Values("If-None-Match")) != 0 {
+			reject(w, 403, "AccessDenied")
+			return
+		}
+		if status, code := s.arm(targets[0], modes[0]); code != "" {
+			reject(w, status, code)
+		} else {
+			w.WriteHeader(status)
+		}
+		return
+	}
 	switch r.Method {
 	case "PUT":
 		if r.Header.Get("If-None-Match") != "*" || len(r.Header.Values("If-None-Match")) != 1 {
@@ -141,20 +227,10 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				headers.Set(name, values[0])
 			}
 		}
-		s.mu.Lock()
-		_, exists := s.objects[key]
-		full := len(s.objects) >= maxObjects
-		if !exists && !full {
-			s.objects[key] = object{body: body, headers: headers}
-		}
-		s.mu.Unlock()
-		switch {
-		case exists:
-			reject(w, 412, "PreconditionFailed")
-		case full:
-			reject(w, 503, "SlowDown")
-		default:
-			w.WriteHeader(http.StatusOK)
+		if status, code := s.put(key, object{body: body, headers: headers}, fault); code != "" {
+			reject(w, status, code)
+		} else {
+			w.WriteHeader(status)
 		}
 	case "GET":
 		s.mu.Lock()
@@ -167,7 +243,14 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					reject(w, 503, "SlowDown")
 					return
 				}
-				w.Header().Set("X-Fixture-Report-Attempts", strconv.Itoa(s.reportAttempts[ids[0]]))
+				attempts := 0
+				if entry := s.reports[s.prefix+"reports/"+ids[0]+".json"]; entry != nil {
+					attempts = entry.attempts
+					if entry.outcome != "" {
+						w.Header().Set("X-Fixture-Report-Outcome", entry.outcome)
+					}
+				}
+				w.Header().Set("X-Fixture-Report-Attempts", strconv.Itoa(attempts))
 			}
 			owned := 0
 			for name := range s.objects {
