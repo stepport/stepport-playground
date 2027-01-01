@@ -236,6 +236,56 @@ Depois que a identidade de limpeza exclui o objeto de teste, a de leitura
 confere o 404 `NoSuchKey`. Um 404 `NoSuchBucket` indica um bucket incorreto.
 Um 403 não comprova ausência. A identidade de preparação lê a sentinela
 protegida antes e depois das verificações para confirmar que continua intacta.
+Espere exatamente 15 PUTs autenticados da identidade de escrita por projeto,
+incluindo as recusas. Nove vêm das tarefas de relatório e seis dos testes
+de permissão. A leitura final da sentinela também deve indicar zero objetos
+no prefixo da execução.
+
+<a id="compatibility"></a>
+## Verifique a revisão para o StepPort Go
+
+A [CI](../../.github/workflows/playground.yml) executa os testes usuais de
+HTTP e notificações em um job separado do S3 local. Execute o comando do
+[início deste guia](#overview) duas vezes. Cada execução exige a aprovação
+de todos os controles nos dois projetos e exibe o tempo desde a compilação
+do cliente de teste até o fim da limpeza. Em uma cópia limpa com histórico
+completo e `sha256sum` do GNU, execute também as verificações a seguir.
+
+```sh
+git rev-parse HEAD
+head -n 1 s3fixture/Dockerfile
+sha256sum s3fixture/Dockerfile s3fixture/go.mod s3fixture/go.sum s3fixture/main.go s3fixture/store.go | sha256sum
+git diff --exit-code 4b892b40162337d4649e880e1848f143f444e2dc -- contracts/payments.json contracts/examples.json
+go test -race -shuffle=on -count=5 -run '^TestS3(Configuration|DisabledReport)$' ./cmd/playground
+go test -race -shuffle=on -count=5 -run '^TestS3Report(WriteBoundary|SkipsUnsuccessfulJobs)$' ./internal/payments
+python3 -B scripts/smoke.py
+python3 -B scripts/postgresql.py
+python3 -B scripts/redis_replay.py
+python3 -B scripts/redis_reports.py
+python3 -B scripts/rabbitmq.py
+python3 -B scripts/check_docs.py --base origin/main
+python3 -B scripts/build_image.py v0.1.0 --revision "$(git rev-parse HEAD)"
+```
+
+O diff compara o contrato e os exemplos HTTP com o último commit antes do
+ciclo do S3. Com o S3 desativado, um relatório retido deve ser concluído
+após a liberação e consultas repetidas devem mostrar a mesma contagem.
+Um servidor em loopback que simula os endpoints da AWS configurados no
+ambiente deve receber zero requisições. Os [testes com relógio virtual](../../internal/payments/s3_test.go)
+verificam que tanto o desligamento quanto o fechamento do handler cancelam
+um PUT em andamento antes do prazo. O build verifica o serviço de forma
+independente sem publicar imagem.
+
+Após o merge, registre o SHA completo da `main` na
+[issue #82](https://github.com/stepport/stepport-playground/issues/82)
+com as URLs das execuções bem-sucedidas do [serviço](https://github.com/stepport/stepport-playground/actions/workflows/playground.yml)
+e da [documentação](https://github.com/stepport/stepport-playground/actions/workflows/docs.yml).
+Inclua as duas durações e o resumo do job do S3 com as versões das ferramentas,
+o digest fixado da imagem de compilação e o SHA-256 dos arquivos usados no
+build da simulação. A imagem local do serviço tem seu próprio ID.
+[Fixe o SHA integrado](index.md#isolation) só após verificar ambas as
+execuções desse commit. Os resultados abrangem apenas a [simulação local](#limits).
+Registre separadamente qualquer observação feita na AWS.
 
 <a id="limits"></a>
 ## Entenda os limites da simulação

@@ -162,13 +162,15 @@ def check_profile(probe, settings):
         expected.append("TestProfile/" + project)
         expected.extend(f"TestProfile/{project}/{case}" for case in CONTROLS)
     passed = re.findall(r"^[ \t]*--- PASS: (\S+) ", result.stdout, re.MULTILINE)
-    if result.returncode or sorted(passed) != sorted(expected):
+    incomplete = re.search(r"^[ \t]*--- (?:FAIL|SKIP):", result.stdout, re.MULTILINE)
+    if result.returncode or incomplete or result.stdout.splitlines()[-1:] != ["PASS"] or sorted(passed) != sorted(expected):
         # Retain source locations only. Never forward SDK or test diagnostics.
         lines = re.findall(r"(?:probe|reports|integrity|faults)_test\.go:[0-9]+(?=:)", result.stdout)
         raise RuntimeError("S3 profile check failed at " + ", ".join(lines))
 
 
 def main():
+    started = time.monotonic()
     previous = signal.signal(signal.SIGTERM, cancel_run)
     try:
         with TemporaryDirectory() as tmp:
@@ -183,7 +185,7 @@ def main():
                     check_calls(compose, label, (1250, 9999, 2000))
         print("Verified signed S3 operations, report counts 0, 2 and 3, overlapping holds, expiry, "
               "writes per key, integrity and seven negative controls, denial, collision, lost acknowledgement, recovery, isolation, "
-              "dependency calls and cleanup in both projects.")
+              f"dependency calls and cleanup in both projects in {time.monotonic() - started:.2f}s.")
     finally:
         signal.signal(signal.SIGTERM, previous)
 

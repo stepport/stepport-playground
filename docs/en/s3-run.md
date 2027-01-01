@@ -221,6 +221,53 @@ After cleanup deletes the probe, the reader verifies a 404 `NoSuchKey`.
 A 404 `NoSuchBucket` indicates the wrong bucket. A 403 gives no evidence
 of absence. The setup identity reads the protected sentinel before and
 after the checks to confirm it survived unchanged.
+Expect exactly 15 authenticated writer PUTs per project, including
+rejections. Nine come from report jobs and six from permission checks.
+The final sentinel read must also show zero objects under the run prefix.
+
+<a id="compatibility"></a>
+## Verify the revision for StepPort Go
+
+[CI](../../.github/workflows/playground.yml) runs the ordinary HTTP and
+notification checks separately from the local S3 job. Run the command
+at the [top of this guide](#overview) twice. Each run requires all
+controls to pass in both projects and prints the elapsed time from
+probe compilation through cleanup. From a clean checkout with full
+history and GNU `sha256sum`, also run these checks.
+
+```sh
+git rev-parse HEAD
+head -n 1 s3fixture/Dockerfile
+sha256sum s3fixture/Dockerfile s3fixture/go.mod s3fixture/go.sum s3fixture/main.go s3fixture/store.go | sha256sum
+git diff --exit-code 4b892b40162337d4649e880e1848f143f444e2dc -- contracts/payments.json contracts/examples.json
+go test -race -shuffle=on -count=5 -run '^TestS3(Configuration|DisabledReport)$' ./cmd/playground
+go test -race -shuffle=on -count=5 -run '^TestS3Report(WriteBoundary|SkipsUnsuccessfulJobs)$' ./internal/payments
+python3 -B scripts/smoke.py
+python3 -B scripts/postgresql.py
+python3 -B scripts/redis_replay.py
+python3 -B scripts/redis_reports.py
+python3 -B scripts/rabbitmq.py
+python3 -B scripts/check_docs.py --base origin/main
+python3 -B scripts/build_image.py v0.1.0 --revision "$(git rev-parse HEAD)"
+```
+
+The diff checks the HTTP contract and examples against the last commit
+before the S3 cycle. With S3 disabled, a held report must complete after
+release and repeated polls must show the same count. A loopback server
+standing in for ambient AWS endpoints must receive zero requests. The
+[virtual clock tests](../../internal/payments/s3_test.go) check that
+both shutdown and handler cleanup cancel a pending PUT before its deadline.
+The build checks the service independently without publishing an image.
+
+After the merge, record the full `main` SHA in
+[issue #82](https://github.com/stepport/stepport-playground/issues/82)
+with the successful [service](https://github.com/stepport/stepport-playground/actions/workflows/playground.yml)
+and [documentation](https://github.com/stepport/stepport-playground/actions/workflows/docs.yml)
+run URLs. Include both durations and the S3 job summary with tool versions,
+the pinned builder digest and the SHA-256 of the fixture build inputs.
+The local service image has its own ID. [Pin the merged SHA](index.md#isolation)
+only after verifying both runs for that commit. These results cover
+[local simulation](#limits) only. Record any AWS observations separately.
 
 <a id="limits"></a>
 ## Understand the simulation

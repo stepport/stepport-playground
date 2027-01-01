@@ -190,7 +190,9 @@ func TestProfile(t *testing.T) {
 			}
 			probeDelete(t, cleanup, key, 204, "")
 			probeGet(t, reader, probeBucket, key, "", 404, "NoSuchKey")
-			probeGet(t, setup, probeBucket, sentinel, protected, 200, "")
+			// Nine application attempts plus six signed writer probes,
+			// including the rejected requests. Only the sentinel remains.
+			reportMonitor{setup, protected}.counters(t, 15, 0)
 		})
 	}
 }

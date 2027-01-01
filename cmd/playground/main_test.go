@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 )
 
 func TestHealthcheck(t *testing.T) {
@@ -140,6 +143,63 @@ func TestS3Configuration(t *testing.T) {
 				reject(t, "S3")
 			}
 		})
+	}
+}
+
+// Exercise the executable's configuration and a successful report together.
+// Ambient SDK settings must never enable publication or credential lookup.
+func TestS3DisabledReport(t *testing.T) {
+	configureTest(t)
+	var calls atomic.Int32
+	trap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer trap.Close()
+	t.Setenv("AWS_ENDPOINT_URL", trap.URL)
+	t.Setenv("AWS_ENDPOINT_URL_S3", trap.URL)
+	t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", trap.URL)
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_ACCESS_KEY_ID", "synthetic")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic")
+	synctest.Test(t, func(t *testing.T) {
+		api, err := newHandler()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer api.Close()
+		send := func(method, path string, status int) *httptest.ResponseRecorder {
+			t.Helper()
+			req := httptest.NewRequest(method, path, nil)
+			req.Header.Set("Authorization", "Bearer test")
+			req.Header.Set("X-Correlation-ID", "disabled")
+			w := httptest.NewRecorder()
+			api.ServeHTTP(w, req)
+			if w.Code != status {
+				t.Fatalf("expected HTTP %d, got %d", status, w.Code)
+			}
+			return w
+		}
+		path := send("POST", "/reports?mode=hold", 202).Header().Get("Location")
+		if !strings.HasPrefix(path, "/reports/") {
+			t.Fatal("expected a report location")
+		}
+		send("PUT", path, 204)
+		synctest.Wait()
+		for range 2 {
+			status := send("GET", path, 200)
+			var job struct {
+				ID, Status string
+				Count      *int
+			}
+			if json.Unmarshal(status.Body.Bytes(), &job) != nil || job.ID == "" || path != "/reports/"+job.ID ||
+				job.Status != "COMPLETED" || job.Count == nil || *job.Count != 0 {
+				t.Fatal("expected the same completed in-memory report")
+			}
+		}
+	})
+	if calls.Load() != 0 {
+		t.Fatal("disabled profile contacted an AWS endpoint")
 	}
 }
 
