@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,7 +24,8 @@ type reportMonitor struct {
 func (m reportMonitor) counters(t *testing.T, attempts, owned int) {
 	t.Helper()
 	h := probeGet(t, m.setup, probeBucket, "protected/sentinel", m.protected, 200, "")
-	if h.Get("X-Fixture-Writer-Attempts") != strconv.Itoa(attempts) || h.Get("X-Fixture-Objects") != strconv.Itoa(owned) {
+	if !slices.Equal(h.Values("X-Fixture-Writer-Attempts"), []string{strconv.Itoa(attempts)}) ||
+		!slices.Equal(h.Values("X-Fixture-Objects"), []string{strconv.Itoa(owned)}) {
 		t.Fatal("unexpected writer attempt or object count")
 	}
 }

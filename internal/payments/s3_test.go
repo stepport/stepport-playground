@@ -85,9 +85,10 @@ func s3Handler(t *testing.T, transport s3RoundTrip) *Handler {
 }
 
 func TestS3ReportWriteBoundary(t *testing.T) {
-	for _, outcome := range []string{"confirmed", "conflict", "timeout", "shutdown"} {
+	for _, outcome := range []string{"confirmed", "conflict", "timeout", "shutdown", "close"} {
 		t.Run(outcome, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				stopping := outcome == "shutdown" || outcome == "close"
 				var id string
 				attempts := 0
 				ack := make(chan struct{})
@@ -109,7 +110,7 @@ func TestS3ReportWriteBoundary(t *testing.T) {
 					}
 					select {
 					case <-r.Context().Done():
-						if outcome == "shutdown" && r.Context().Err() != context.Canceled {
+						if stopping && r.Context().Err() != context.Canceled {
 							t.Error("shutdown did not cancel S3 request")
 						}
 					case <-ack:
@@ -139,9 +140,13 @@ func TestS3ReportWriteBoundary(t *testing.T) {
 				}
 				reportRequest(t, api, "PUT", path, 409)
 				switch outcome {
-				case "shutdown":
+				case "shutdown", "close":
 					start := time.Now()
-					api.StopReports()
+					if outcome == "shutdown" {
+						api.StopReports()
+					} else {
+						api.Close()
+					}
 					if time.Since(start) != 0 {
 						t.Fatal("shutdown waited for the S3 deadline")
 					}
@@ -153,7 +158,7 @@ func TestS3ReportWriteBoundary(t *testing.T) {
 					close(ack)
 				}
 				synctest.Wait()
-				if outcome != "shutdown" {
+				if !stopping {
 					for range 2 {
 						got := reportRequest(t, api, "GET", path, 200)
 						if got.ID != id {

@@ -112,11 +112,14 @@ class S3FixtureTest(unittest.TestCase):
         for project in ("A", "B"):
             passes.append(f"    --- PASS: TestProfile/{project} (0.00s)")
             passes.extend(f"        --- PASS: TestProfile/{project}/{case} (0.00s)" for case in s3.CONTROLS)
-        for invalid in (passes[:1], passes[:-1], passes + passes[-1:], passes[:-1] + passes[2:3]):
+        for invalid in (passes, passes[:1] + ["PASS"], passes[:-1] + ["PASS"],
+                        passes + passes[-1:] + ["PASS"], passes[:-1] + passes[2:3] + ["PASS"],
+                        passes + ["    --- SKIP: unexpected (0.00s)", "PASS"],
+                        passes + ["    --- FAIL: unexpected (0.00s)", "PASS"]):
             run.side_effect = [subprocess.CompletedProcess([], 0, "\n".join(invalid), "")]
             with self.assertRaises(RuntimeError):
                 s3.check_profile("probe", {})
-        run.side_effect = [subprocess.CompletedProcess([], 0, "\n".join(passes), "")]
+        run.side_effect = [subprocess.CompletedProcess([], 0, "\n".join(passes + ["PASS", ""]), "")]
         s3.check_profile("probe", {"A_PREFIX": "private"})
         self.assertEqual(run.call_args.kwargs["env"], {"A_PREFIX": "private"})
 
@@ -146,10 +149,12 @@ class S3FixtureTest(unittest.TestCase):
     @patch("builtins.print")
     @patch("s3.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", ""))
     def test_runner_checks_both_projects_and_removes_them(self, run, output):
-        with (patch("s3.startup_controls"), patch("s3.check_calls") as journals,
+        with (patch("s3.time.monotonic", side_effect=[5.0, 40.25]),
+              patch("s3.startup_controls"), patch("s3.check_calls") as journals,
               patch("s3.start", side_effect=[{"A_HTTP": "first"}, {"B_HTTP": "second"}]) as start,
               patch("s3.check_profile") as probe):
             s3.main()
+        self.assertIn("35.25s", output.call_args.args[0])
         self.assertEqual([c.args[2] for c in start.call_args_list], ["A", "B"])
         first, second = (c.args[0] for c in start.call_args_list)
         self.assertIsNot(first, second)
