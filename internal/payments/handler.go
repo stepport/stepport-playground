@@ -29,6 +29,7 @@ type Config struct {
 	RedisAddr, RedisRunID, RedisWriterPassword       string
 	ReportRedisAddr, ReportRedisRunID                string
 	ReportRedisWriterPassword, ReportRedisTTLSeconds string
+	S3                                               *S3Config
 	Token                                            string
 	BankTimeout                                      time.Duration
 }
@@ -84,6 +85,15 @@ func New(cfg Config) (*Handler, error) {
 	replay := cfg.RedisAddr != "" || cfg.RedisRunID != "" || cfg.RedisWriterPassword != ""
 	reports := cfg.ReportRedisAddr != "" || cfg.ReportRedisRunID != "" ||
 		cfg.ReportRedisWriterPassword != "" || cfg.ReportRedisTTLSeconds != ""
+	if cfg.S3 != nil {
+		if replay || reports || cfg.PostgresURL != "" || cfg.RabbitMQURL != "" || cfg.RabbitMQTestToken != "" {
+			return nil, errors.New("run S3 separately from Redis, PostgreSQL and RabbitMQ")
+		}
+		if err := cfg.S3.validate(cfg.Token); err != nil {
+			return nil, err
+		}
+		s.reports.write = cfg.S3.writer(s3Transport())
+	}
 	if replay && reports || (replay || reports) && cfg.PostgresURL != "" {
 		return nil, errors.New("choose only one of Redis replay, Redis reports or PostgreSQL for this run")
 	}

@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "status": "proposed",
+  "bucket": "example-report-bucket",
+  "region": "us-east-1",
+  "prefix": "runs/demo-01/",
+  "payments": {
+    "beforeHold": [
+      { "amount": 1250, "currency": "BRL", "status": "AUTHORIZED" },
+      { "amount": 9999, "currency": "BRL", "status": "DECLINED" }
+    ],
+    "duringHold": [
+      { "amount": 2000, "currency": "BRL", "status": "AUTHORIZED" }
+    ]
+  },
+  "reports": [
+    {
+      "name": "empty",
+      "reportId": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "location": "/reports/ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "count": 0,
+      "key": "runs/demo-01/reports/ABCDEFGHIJKLMNOPQRSTUVWXYZ.json",
+      "contentType": "application/json",
+      "metadata": {
+        "report-version": "1",
+        "report-id": "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+      },
+      "body": "{\"id\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"status\":\"COMPLETED\",\"count\":0}",
+      "size": 66,
+      "sha256": "6f7a8d83f8c5a8089e3cfd0954edd7a354d4376ddd98ccfe02cbe36e422cace6"
+    },
+    {
+      "name": "held",
+      "reportId": "BCDEFGHIJKLMNOPQRSTUVWXYZ2",
+      "location": "/reports/BCDEFGHIJKLMNOPQRSTUVWXYZ2",
+      "count": 2,
+      "key": "runs/demo-01/reports/BCDEFGHIJKLMNOPQRSTUVWXYZ2.json",
+      "contentType": "application/json",
+      "metadata": {
+        "report-version": "1",
+        "report-id": "BCDEFGHIJKLMNOPQRSTUVWXYZ2"
+      },
+      "body": "{\"id\":\"BCDEFGHIJKLMNOPQRSTUVWXYZ2\",\"status\":\"COMPLETED\",\"count\":2}",
+      "size": 66,
+      "sha256": "be059ba6d134638fdeeef64e73aa5bfa4e08d7f587e6b71e5c217f1d8fd02cea"
+    },
+    {
+      "name": "next",
+      "reportId": "CDEFGHIJKLMNOPQRSTUVWXYZ23",
+      "location": "/reports/CDEFGHIJKLMNOPQRSTUVWXYZ23",
+      "count": 3,
+      "key": "runs/demo-01/reports/CDEFGHIJKLMNOPQRSTUVWXYZ23.json",
+      "contentType": "application/json",
+      "metadata": {
+        "report-version": "1",
+        "report-id": "CDEFGHIJKLMNOPQRSTUVWXYZ23"
+      },
+      "body": "{\"id\":\"CDEFGHIJKLMNOPQRSTUVWXYZ23\",\"status\":\"COMPLETED\",\"count\":3}",
+      "size": 66,
+      "sha256": "a61de1cf4207f201c6fe4a8bd14beba5ac152891347ee9888cde3a310e071b75"
+    }
+  ]
+}

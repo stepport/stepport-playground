@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 )
 
 func TestHealthcheck(t *testing.T) {
@@ -26,6 +30,12 @@ func TestHealthcheck(t *testing.T) {
 
 func configureTest(t *testing.T) {
 	t.Helper()
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(name, "PLAYGROUND_S3_") || name == "AWS_ENDPOINT_URL" || name == "AWS_ENDPOINT_URL_S3" {
+			unsetTestEnv(t, name)
+		}
+	}
 	t.Setenv("CUSTOMER_URL", "http://customer")
 	t.Setenv("BANK_URL", "http://bank")
 	t.Setenv("BANK_TIMEOUT", "")
@@ -41,6 +51,156 @@ func configureTest(t *testing.T) {
 	t.Setenv("PLAYGROUND_REPORT_REDIS_RUN_ID", "")
 	t.Setenv("PLAYGROUND_REPORT_REDIS_WRITER_PASSWORD", "")
 	t.Setenv("PLAYGROUND_REPORT_REDIS_TTL_SECONDS", "")
+}
+
+func unsetTestEnv(t *testing.T, name string) {
+	t.Helper()
+	t.Setenv(name, "") // Restore the original value at cleanup.
+	if err := os.Unsetenv(name); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestS3Configuration(t *testing.T) {
+	configureTest(t)
+	run := strings.Repeat("0a", 16)
+	secret := strings.Repeat("ab", 32)
+	settings := map[string]string{
+		"PLAYGROUND_S3_ENDPOINT":      "http://s3:9000",
+		"PLAYGROUND_S3_REGION":        "us-east-1",
+		"PLAYGROUND_S3_BUCKET":        "playground-reports",
+		"PLAYGROUND_S3_PREFIX":        "runs/" + run + "/",
+		"PLAYGROUND_S3_WRITER_SECRET": secret,
+	}
+	t.Setenv("AWS_ACCESS_KEY_ID", "report-writer")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", strings.Repeat("bc", 32))
+	t.Setenv("AWS_REGION", "us-east-1")
+	reject := func(t *testing.T, want string) {
+		t.Helper()
+		api, err := newHandler()
+		if err == nil {
+			api.Close()
+			t.Fatal("expected S3 configuration to fail before serving")
+		}
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("expected an error about %s", want)
+		}
+		for _, raw := range []string{"invalid-secret", secret, run, "://", os.Getenv("AWS_SECRET_ACCESS_KEY")} {
+			if strings.Contains(err.Error(), raw) {
+				t.Fatal("S3 configuration error exposed input")
+			}
+		}
+	}
+	t.Run("default", func(t *testing.T) {
+		t.Setenv("AWS_ENDPOINT_URL", "https://invalid-secret.example")
+		if cfg, err := s3Config(); cfg != nil || err != nil {
+			t.Fatal("ambient AWS settings must not enable S3")
+		}
+	})
+	t.Run("empty", func(t *testing.T) {
+		t.Setenv("PLAYGROUND_S3_PREFIX", "")
+		reject(t, "S3")
+		for name := range settings {
+			t.Setenv(name, "")
+		}
+		reject(t, "S3")
+	})
+	for name, value := range settings {
+		t.Setenv(name, value)
+	}
+	api, err := newHandler()
+	if err != nil {
+		t.Fatal("expected a valid local S3 profile without connecting")
+	}
+	api.Close()
+	for name := range settings {
+		t.Run("missing/"+name, func(t *testing.T) {
+			unsetTestEnv(t, name)
+			reject(t, name)
+			t.Setenv(name, "")
+			reject(t, name)
+		})
+	}
+	for name, invalid := range map[string][]string{
+		"PLAYGROUND_S3_ENDPOINT":              {"http://s3:9000?X-Amz-Signature=invalid-secret"},
+		"PLAYGROUND_TOKEN":                    {secret},
+		"PLAYGROUND_S3_READER_SECRET":         {"invalid-secret"},
+		"PLAYGROUND_S3_OBSERVER_SECRET":       {"invalid-secret"},
+		"PLAYGROUND_S3_CLEANUP_SECRET":        {"invalid-secret"},
+		"PLAYGROUND_S3_ACCESS_KEY_ID":         {"report-writer"},
+		"PLAYGROUND_S3_invalid-secret":        {""},
+		"AWS_ENDPOINT_URL":                    {"", "https://invalid-secret.example"},
+		"AWS_ENDPOINT_URL_S3":                 {"", "https://invalid-secret.example"},
+		"PLAYGROUND_REDIS_ADDR":               {"redis:6379"},
+		"PLAYGROUND_REPORT_REDIS_TTL_SECONDS": {"120"},
+		"PLAYGROUND_POSTGRES_URL":             {"postgres://writer:invalid-secret@db/payments"},
+		"PLAYGROUND_RABBITMQ_URL":             {"amqp://app:invalid-secret@rabbitmq:5672/"},
+		"PLAYGROUND_RABBITMQ_TEST_TOKEN":      {secret},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, value := range invalid {
+				t.Setenv(name, value)
+				reject(t, "S3")
+			}
+		})
+	}
+}
+
+// Exercise the executable's configuration and a successful report together.
+// Ambient SDK settings must never enable publication or credential lookup.
+func TestS3DisabledReport(t *testing.T) {
+	configureTest(t)
+	var calls atomic.Int32
+	trap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer trap.Close()
+	t.Setenv("AWS_ENDPOINT_URL", trap.URL)
+	t.Setenv("AWS_ENDPOINT_URL_S3", trap.URL)
+	t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", trap.URL)
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_ACCESS_KEY_ID", "synthetic")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic")
+	synctest.Test(t, func(t *testing.T) {
+		api, err := newHandler()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer api.Close()
+		send := func(method, path string, status int) *httptest.ResponseRecorder {
+			t.Helper()
+			req := httptest.NewRequest(method, path, nil)
+			req.Header.Set("Authorization", "Bearer test")
+			req.Header.Set("X-Correlation-ID", "disabled")
+			w := httptest.NewRecorder()
+			api.ServeHTTP(w, req)
+			if w.Code != status {
+				t.Fatalf("expected HTTP %d, got %d", status, w.Code)
+			}
+			return w
+		}
+		path := send("POST", "/reports?mode=hold", 202).Header().Get("Location")
+		if !strings.HasPrefix(path, "/reports/") {
+			t.Fatal("expected a report location")
+		}
+		send("PUT", path, 204)
+		synctest.Wait()
+		for range 2 {
+			status := send("GET", path, 200)
+			var job struct {
+				ID, Status string
+				Count      *int
+			}
+			if json.Unmarshal(status.Body.Bytes(), &job) != nil || job.ID == "" || path != "/reports/"+job.ID ||
+				job.Status != "COMPLETED" || job.Count == nil || *job.Count != 0 {
+				t.Fatal("expected the same completed in-memory report")
+			}
+		}
+	})
+	if calls.Load() != 0 {
+		t.Fatal("disabled profile contacted an AWS endpoint")
+	}
 }
 
 func TestHandlerConfiguration(t *testing.T) {

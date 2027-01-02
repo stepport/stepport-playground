@@ -5,11 +5,11 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: gomod
-    directory: /
+    directories: ["/", "/s3fixture"]
     schedule:
       interval: weekly
   - package-ecosystem: docker
-    directories: ["/", "/postgres", "/redis", "/rabbitmq"]
+    directories: ["/", "/postgres", "/redis", "/rabbitmq", "/s3fixture"]
     schedule:
       interval: weekly
   - package-ecosystem: docker-compose

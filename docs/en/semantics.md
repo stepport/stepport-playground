@@ -94,15 +94,19 @@ no Retry-After. GET returns 200 for known jobs and never advances work.
 Stopping a poll leaves the job running. Unknown IDs return 404
 `REPORT_NOT_FOUND`.
 
-- `mode=complete` (default) publishes `COMPLETED` with the payment count
-  at submission after 150 ms. `mode=fail` publishes `FAILED` instead.
+- `mode=complete` (default) waits 150 ms before publishing the count
+  at submission. `mode=fail` returns `FAILED` without writing a result.
 - `mode=hold` waits for a single empty PUT to the status URL. A 204
   acknowledges release. The worker then publishes the number of payments
   present at submission, even if more arrived before release. A second release or an
   automatic job returns 409 `REPORT_NOT_PENDING`. Without release the job
-  fails after six seconds. With the [optional Redis cache](persistence.md#reports),
-  the job stays pending until the write succeeds or fails. See the
-  [timing checks](persistence.md#report-timing) for cancellation and shutdown.
+  fails after six seconds.
+
+With the [Redis cache](persistence.md#reports) or the separate
+[S3 profile](s3-run.md#publication), the job stays pending during the
+write. Only a confirmed write permits `COMPLETED`. Both `PENDING` and
+`FAILED` omit the count. See the [Redis timing checks](persistence.md#report-timing)
+and [S3 outcomes](s3.md#outcomes) for cancellation and shutdown.
 
 Run the smoke client from the repository root. It submits once and accepts
 only one relative `Location` matching the ID in the 202 body. On the same

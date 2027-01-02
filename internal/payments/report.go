@@ -134,7 +134,7 @@ func (reg *reportRegistry) start(mode string, count int) (report, bool) {
 		reg.mu.Unlock()
 
 		// Keep the pending slot and snapshot private until confirmation.
-		// Polls and other jobs must not wait for Redis.
+		// Polls and other jobs must not wait for storage.
 		completed := report{ID: result.ID, Status: "COMPLETED", Count: &count}
 		if success && reg.write != nil {
 			ctx, cancel := context.WithTimeout(reg.stop, defaultTimeout)

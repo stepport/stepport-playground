@@ -14,8 +14,9 @@ python3 -B scripts/rabbitmq.py
 ```
 
 Primeiro, o script verifica credenciais duplicadas e força o esgotamento do
-prazo de prontidão. Ele desfaz a inicialização parcial, inicia dois projetos
-independentes e confirma que as entregas ficam isoladas mesmo com publicações
+prazo de prontidão. Ele envia SIGTERM a si mesmo durante essa inicialização
+parcial e verifica a limpeza. Em seguida, inicia dois projetos independentes
+e confirma que as entregas ficam isoladas mesmo com publicações
 na mesma rota nos dois projetos. Também verifica operações negadas. O broker
 deve aceitar conexões e informar os [vínculos configurados](rabbitmq.md#profile)
 antes da inicialização do serviço. Os dois históricos do WireMock precisam
@@ -93,8 +94,23 @@ Após uma entrada malformada, uma versão incompatível e o esgotamento das
 tentativas, um novo comando para o pagamento inalterado tem sucesso.
 Confira novamente os dois históricos completos dos mocks. O script
 interrompe o serviço com SIGTERM e exige encerramento normal em até seis
-segundos. Antes de remover o projeto, consulta o broker para confirmar que
-as duas filas de estorno estão vazias e sem consumidores.
+segundos. Cada broker deve informar exatamente quatro filas vazias e
+nenhum consumidor.
+
+O [teste de entrega pendente](../../rabbitmq/commands_test.go) inicia um
+consumidor temporário no primeiro broker. O proxy retém `basic.deliver`
+e envia SIGTERM antes que o consumidor receba o corpo. Após o encerramento
+normal, um leitor substituto deve receber o mesmo comando com o indicador de
+reentrega e confirmar o recebimento. Isso verifica a devolução de uma entrega
+pendente. A falha separada após o efeito verifica a deduplicação sem encerrar
+o processo.
+
+O script consulta os dois brokers novamente, remove cada projeto e usa os
+rótulos do Docker para procurar contêineres, redes e volumes remanescentes.
+Ctrl+C ou SIGTERM encerra o grupo de processos de teste e aciona a limpeza.
+SIGKILL e falhas do daemon do Docker podem impedir a limpeza. Inspecione
+apenas o projeto afetado antes de removê-lo. Nunca faça uma limpeza global
+em um host Docker compartilhado.
 
 Uma resposta 503 da rota de saúde indica que o consumidor está indisponível.
 Reserve cinco segundos para cada etapa de conexão, registro e confirmação
@@ -170,3 +186,92 @@ em uma máquina local confiável, use dados descartáveis e nunca compartilhe
 variáveis de ambiente, a configuração renderizada do Compose ou a saída da
 inspeção de contêineres. O script fecha as conexões e remove apenas os próprios
 projetos em caso de sucesso, falha ou esgotamento de prazo.
+
+<a id="diagnose"></a>
+## Diagnostique uma entrega sem o StepPort
+
+Para uma verificação manual, insira estes comandos no [subshell](#manual)
+após enviar um [estorno](rabbitmq.md#refund). Defina `command_id` com o UUID
+do comando em minúsculas. Desative o rastreamento de comandos do shell.
+O curl recebe o token pela entrada padrão.
+
+```sh
+curl -sS -w '\nHTTP %{http_code}\n' "$base/health"
+printf 'header = "Authorization: Bearer %s"\n' "$PLAYGROUND_RABBITMQ_TEST_TOKEN" |
+  curl -sS --config - -w '\nHTTP %{http_code}\n' -H 'X-Correlation-ID: check-refund' \
+    "$base/test/rabbitmq/commands/$command_id"
+docker compose exec -T rabbitmq sh -ec '
+  rabbitmqctl --quiet list_queues -p "run-$PLAYGROUND_RABBITMQ_RUN_ID" \
+    name messages_ready messages_unacknowledged consumers'
+```
+
+Espere um consumidor em `payment.refunds`. Mensagens prontas sem consumidor
+sugerem falha na inicialização ou na conexão. Uma mensagem sem confirmação
+ainda está pendente. Em caso de 404 `COMMAND_NOT_FOUND`, confira o virtual
+host, a rota e o ID. Repita apenas a leitura dentro da janela de dois
+segundos. Compare a sequência das tentativas e a quantidade de efeitos com
+a [matriz de falhas](rabbitmq.md#failure). Em caso de rejeição, inspecione
+`payment.refunds.dead` com o usuário `dead`. Um leitor inscrito pode já ter
+esvaziado a fila. As verificações automatizadas comparam a mensagem rejeitada
+real, o estado do pagamento e os históricos, mesmo quando a fila termina vazia.
+
+<a id="rollback"></a>
+## Volte ao perfil padrão
+
+Saia do subshell para remover o broker e descartar as credenciais.
+Inicie apenas o arquivo base em um projeto novo. Espere `customer`, `bank`,
+`playground` e HTTP 200 com status `UP`. As duas rotas de teste ficam ausentes.
+
+```sh
+(
+  set -eu
+  export COMPOSE_PROJECT_NAME="base-$(openssl rand -hex 16)"
+  export PLAYGROUND_PORT=0 CUSTOMER_PORT=0 BANK_PORT=0
+  export PLAYGROUND_TOKEN="$(openssl rand -hex 32)"
+  trap 'docker compose -f compose.yaml down --volumes --rmi local' EXIT
+  docker compose -f compose.yaml up --build --wait --wait-timeout 120
+  docker compose -f compose.yaml ps --format '{{.Service}}'
+  base="http://$(docker compose -f compose.yaml port playground 8080)"
+  curl -fsS "$base/health"
+  command="$base/test/rabbitmq/commands/00000000-0000-4000-8000-000000000000"
+  test "$(curl -sS -o /dev/null -w '%{http_code}' "$command")" = 404
+  test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$command/fault")" = 404
+)
+```
+
+<a id="compatibility"></a>
+## Reproduza as verificações de compatibilidade
+
+O [job do RabbitMQ](../../.github/workflows/playground.yml) executa o primeiro
+comando deste guia duas vezes. Ele procura credenciais, URLs do broker e
+marcadores de conteúdo na saída dos testes e nas evidências de pagamento.
+Da saída do cliente, exibe apenas nomes e durações dos casos verificados.
+Execute as verificações a seguir separadamente em uma cópia limpa com
+histórico Git completo.
+
+```sh
+git rev-parse HEAD
+head -n 1 rabbitmq/Dockerfile
+git diff --exit-code 059df078742cc2f49640ec37d2bfdfe51604e161 -- contracts/payments.json contracts/examples.json
+python3 -B scripts/smoke.py
+python3 -B scripts/redis_replay.py
+python3 -B scripts/redis_reports.py
+python3 -B scripts/postgresql.py
+python3 -B scripts/check_docs.py --base origin/main
+python3 -B scripts/build_image.py v0.1.0 --revision "$(git rev-parse HEAD)"
+```
+
+O diff compara o contrato e os exemplos HTTP com a última revisão anterior
+a este ciclo. O teste de fumaça sem broker inclui notificações e verifica
+que os históricos do cliente e do banco permanecem inalterados na repetição
+e no estorno HTTP, inclusive no segundo estorno que retorna 409. O teste de
+imagem compila localmente o commit selecionado. A versão do exemplo não
+gera lançamento nem publicação.
+
+Para fixar a revisão no StepPort Go, use o commit integrado registrado na
+[issue de compatibilidade](https://github.com/stepport/stepport-playground/issues/70)
+com as execuções do [serviço](https://github.com/stepport/stepport-playground/actions/workflows/playground.yml)
+e da [documentação](https://github.com/stepport/stepport-playground/actions/workflows/docs.yml).
+Distinga o digest da imagem base do broker no Dockerfile do ID da imagem
+local do serviço exibido pelo build. Nenhum deles garante durabilidade após
+reinícios. O estado dos pagamentos e os registros de deduplicação ficam em memória.

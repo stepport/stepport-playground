@@ -226,3 +226,36 @@ func verifyCommands(t *testing.T, report map[string]evidence) {
 		}
 	}
 }
+
+// The regular consumer has already stopped and the runner verified empty
+// queues. Hold basic.deliver before the temporary worker sees the payload.
+// Its SIGTERM must leave the command available to a replacement reader.
+func TestPendingShutdown(t *testing.T) {
+	_, stopped := withInterruption(t, stopConsumer)
+	msg := refund("11111111-1111-4111-8111-111111111111")
+	publishRefund(t, first.channel(t, "command"), msg)
+	stopped("")
+
+	ch := first.channel(t, "app")
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		d, ok, err := ch.Get("payment.refunds", false)
+		if err != nil {
+			t.Fatal("replacement reader failed")
+		}
+		if ok {
+			if !d.Redelivered || d.MessageId != msg.MessageId || d.CorrelationId != msg.CorrelationId ||
+				d.Exchange != commands || d.RoutingKey != refundKey || !bytes.Equal(d.Body, msg.Body) {
+				t.Fatal("pending command identity or redelivery mismatch")
+			}
+			if d.Ack(false) != nil {
+				t.Fatal("replacement acknowledgement failed")
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pending command unavailable after worker shutdown")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
