@@ -1,13 +1,12 @@
 <a id="overview"></a>
-# Teste eventos de pagamento com RabbitMQ
+# Teste eventos de pagamento e estornos com RabbitMQ
 
 O [perfil isolado AMQP 0-9-1](rabbitmq-run.md#overview) publica um evento
 quando o serviço registra uma nova autorização. Repetir a chave de
 idempotência preserva o resultado HTTP sem publicar novamente.
-Os [exemplos versionados](../../contracts/rabbitmq-examples.json) ainda
-marcam o contrato completo como proposta. A autorização já está disponível.
-O [comando de estorno](#refund) e os [casos de falha](#failure) descrevem
-um consumidor futuro. Os estornos via HTTP funcionam de forma independente.
+Os [exemplos versionados](../../contracts/rabbitmq-examples.json) abrangem
+autorizações, [comandos de estorno](#refund), [rejeições e reentrega](#failure).
+Os estornos via HTTP também funcionam com o perfil de mensageria desativado.
 
 <a id="baseline"></a>
 ## Verifique o comportamento HTTP e revise os exemplos offline
@@ -65,20 +64,21 @@ isolada e mantenha a URL fora dos logs.
 |---|---|---|
 | `payment.events` | `payment.authorized.v1` | Assinante independente em `payment.reference` e uma fila separada para o observador |
 | `payment.commands` | `payment.refund.v1` | Fila do serviço `payment.refunds` |
+| `payment.commands` | `stock.reserve.v1` | Verificação independente de roteamento em `payment.command.reference` |
 | `payment.dead` | `payment.refund.rejected.v1` | Fila de mensagens rejeitadas `payment.refunds.dead` |
 
 Quem provisiona a topologia configura também o envio das mensagens
 rejeitadas de `payment.refunds` para `payment.dead` com a chave de rejeição.
 Use credenciais temporárias distintas por função, limitadas à execução.
-O serviço publica eventos. A fila de estornos fica reservada para o
-consumidor. O publicador de teste só pode enviar comandos. Os observadores
-leem suas próprias filas exclusivas com nomes gerados pelo servidor.
-Nunca vincule um observador à
-exchange de comandos nem dispute as entregas da aplicação.
+O serviço publica eventos. O [consumidor](../../internal/payments/refund_worker.go)
+tem acesso exclusivo para consumir a fila de estornos. O publicador de
+teste só pode enviar comandos. Os observadores leem suas próprias filas
+exclusivas com nomes gerados pelo servidor. Nunca vincule um observador
+à exchange de comandos nem dispute as entregas da aplicação.
 
 Confira os vínculos e aguarde o registro dos consumidores antes de enviar
 qualquer requisição. A verificação de saúde HTTP por si só não garante
-essa prontidão. A cada caso automatizado, inicie uma nova observação no
+a prontidão do assinante. A cada teste, inicie uma nova observação no
 registro e conte todas as entregas em **[0, 2000 ms)** por um relógio
 monotônico, inclusive as anteriores à resposta HTTP. Conclua as ações nesse
 intervalo. A falta de confirmação do registro, o estouro do prazo, a perda
@@ -151,56 +151,90 @@ descarta o estado em memória.
 <a id="refund"></a>
 ## Verifique um comando de estorno
 
-1. Crie um pagamento autorizado. Use seu ID no exemplo `refund`. Envie uma
-   vez com um novo ID de comando em `messageId`, uma correlação como
-   `refund-01` em `correlationId` e as mesmas regras de propriedades e
-   headers acima. Registre o resultado da publicação. Nunca reenvie por
-   timeout.
-2. Repita apenas o `GET /payments/{id}` dentro do prazo. Espere 200, o ID
-   original e `REFUNDED`. Confira uma transição aplicada no histórico de
-   teste do serviço e nenhuma chamada adicional ao cliente ou ao banco.
-   Um estorno posterior por HTTP deve retornar 409 `ALREADY_REFUNDED`.
-3. Teste uma repetição explícita em separado. O consumidor registra o ID
-   do comando, o tipo, a versão do esquema, o pagamento de destino e o
-   resultado de forma atômica com a transição antes de
-   confirmar a entrega manualmente. Ele confirma repetições idênticas sem
-   reaplicar o efeito. Mantenha os registros durante a vida da instância.
-   Limite o armazenamento e recuse novos comandos ao atingir a capacidade,
-   sem descartar os IDs ativos.
+1. Inicie uma [pilha temporária](rabbitmq-run.md#manual) com
+   `PLAYGROUND_RABBITMQ_URL` e `PLAYGROUND_RABBITMQ_TEST_TOKEN`. Sem o token,
+   a URL habilita apenas a publicação de autorizações. Com o token, aguarde
+   o retorno 200 de `GET /health` após o registro do consumidor.
+2. Crie um pagamento autorizado. Use o ID no exemplo `refund`. Envie uma
+   vez como `command` com `messageId` novo, uma correlação como `refund-01`
+   em `correlationId`, tipo `payment.refund.v1`, tipo de conteúdo
+   `application/json` e `schemaVersion` igual a 1 em int32. Use UUIDs
+   minúsculos com hífens para ambos os IDs. A correlação deve estar em
+   UTF-8, ter conteúdo além de espaços, sem caracteres de controle e no
+   máximo 255 bytes. O corpo deve conter exatamente um campo `paymentId`
+   e caber em 64 KiB. Registre o resultado da publicação com `mandatory`
+   e da confirmação. Nunca reenvie por timeout.
+3. Em até dois segundos, confira em `GET /payments/{id}` o status 200,
+   o ID original e `REFUNDED`. Confira um efeito no [registro de tentativas](#evidence)
+   e compare os históricos completos dos dois mocks para confirmar que não
+   houve chamadas adicionais. Repita apenas leituras. Um estorno posterior
+   via HTTP deve retornar 409 `ALREADY_REFUNDED`.
+
+O [consumidor](../../internal/payments/refund_worker.go) é exclusivo e usa
+fila clássica, confirmações manuais e prefetch de uma entrega. A decisão
+ocorre sob o [bloqueio do pagamento](../../internal/payments/store.go).
+O serviço registra em conjunto a transição, o resultado da deduplicação
+e a evidência antes da confirmação. O estorno não publica um evento de
+resultado. Uma publicação incerta da autorização preserva essa decisão.
+
+A chave é o UUID do comando. Para versão e tipo válidos, o pagamento de
+destino define o conteúdo. Uma mudança de correlação por si só não tem
+efeito de negócio. Os registros expiram juntos ao encerrar a instância.
+Não há remoção por tempo, persistência entre reinicializações nem garantia
+de entrega exatamente uma vez.
+
+<a id="evidence"></a>
+## Consulte tentativas e efeitos
+
+Use um token de teste separado e novo de 64 caracteres hexadecimais
+minúsculos como credencial Bearer e envie `X-Correlation-ID` nas duas rotas
+de teste. Nunca use a credencial de pagamento. Sem o consumidor essas rotas
+ficam indisponíveis. Use UUIDs minúsculos e omita parâmetros de consulta.
+
+| Requisição | Resposta esperada |
+|---|---|
+| `GET /test/rabbitmq/commands/{id}` | 404 `COMMAND_NOT_FOUND` antes do processamento. Depois, 200 com `commandId`, `effects` e `attempts` em ordem. Compare com o [exemplo de reentrega](../../contracts/rabbitmq-examples.json). |
+| `POST /test/rabbitmq/commands/{id}/fault` | Programe a falha para um ID novo antes de enviar. Use JSON `{"fault":"redeliver"}` ou `{"fault":"exhaust"}`. Espere 204 uma vez e 409 `COMMAND_EXISTS` ao reutilizar. |
+
+Cada tentativa informa a sequência, o indicador de reentrega do consumidor,
+o resultado e o ID do pagamento validado. O registro omite mensagens brutas e
+correlações. Um UUID inválido de comando não deixa registro. Os primeiros
+1.024 IDs, inclusive reservas de falha, mantêm suas vagas. No limite, o serviço
+rejeita novos comandos e as requisições para novos IDs retornam 503
+`COMMAND_LIMIT`. Mais de 16 tentativas para um ID tornam a evidência
+incompleta. O GET retorna 503 `EVIDENCE_OVERFLOW`. Descarte a pilha em
+ambos os casos.
 
 <a id="failure"></a>
 ## Distinga reentrega de rejeição
 
-Use casos isolados e um histórico exclusivo de teste com IDs dos comandos,
-números das tentativas, indicadores de reentrega e transições aplicadas.
-A confirmação ao publicador por si só não comprova o processamento.
-Conte as tentativas reais do consumidor de forma independente.
+Compare as [verificações independentes](rabbitmq-run.md#commands) com os
+casos a seguir. Use novos IDs exceto quando a repetição ou o conflito
+exigir reutilização. A confirmação só comprova o resultado no broker.
 
-- **Reentrega.** Feche o canal do consumidor uma única vez após aplicar o
-  estorno e antes de confirmar a entrega. Retome o consumo. Exija um envio,
-  duas tentativas com o mesmo ID, a segunda marcada como `redelivered`, um
-  efeito e nenhuma mensagem na fila de rejeitadas.
-- **Rejeição.** Envie `unsupported` a `payment.commands` com a versão 2
-  do esquema e compare a mensagem rejeitada com `rejected`. Experimente
-  também reutilizar o ID com conteúdo diferente e usar um ID novo para
-  um pagamento já estornado ou recusado. Rejeite cada comando sem
-  recolocá-lo na fila nem aplicar efeito adicional.
-- **Esgotamento.** Force uma falha transitória antes de aplicar o efeito.
-  Permita um único retorno à fila. Se a segunda tentativa falhar, rejeite
-  sem recolocar na fila. Confira zero efeitos e o processamento bem-sucedido
-  de um novo comando válido.
+| Caso | Resultados do consumidor em ordem | Transições aplicadas por ID | Mensagens na fila de rejeitadas por esta ação |
+|---|---|---|---|
+| Dois envios explícitos idênticos | `APPLIED`, `DUPLICATE`, ambos os indicadores falsos | 1 | 0 |
+| Mesmo ID após sucesso, outro destino | `ID_CONFLICT` depois das tentativas anteriores | 1 preservada, sem alteração no novo destino | 1 |
+| Novo ID para pagamento estornado, recusado ou ausente | `ALREADY_REFUNDED`, `NOT_AUTHORIZED` ou `PAYMENT_NOT_FOUND` | 0 | 1 |
+| Versão incompatível ou corpo malformado | `INVALID_COMMAND`, sem ID de pagamento na evidência | 0 | 1 |
+| Um envio com `redeliver` | `APPLIED`, `DUPLICATE`, segundo indicador verdadeiro | 1 | 0 |
+| Um envio com `exhaust` | `RETRY`, `EXHAUSTED`, segundo indicador verdadeiro | 0 | 1 |
 
-Para cada rejeição definitiva, inspecione a própria fila
-`payment.refunds.dead` com o leitor dedicado do ambiente de teste.
-Espere uma mensagem na rota de rejeição com a identidade e o corpo
-originais do comando. Localize a entrada de `x-death` para a fila
-`payment.refunds`, motivo `rejected` e contagem 1. Confira a exchange e a
-chave de roteamento originais nessa entrada. A contagem mede os
-encaminhamentos por rejeição, mesmo após duas tentativas. Uma cópia em
-outro vínculo não comprova que a mensagem chegou àquela fila.
+A primeira falha fecha o canal após o efeito e antes da confirmação.
+O consumidor abre outro canal na mesma conexão. A segunda falha simula
+um erro transitório antes do processamento e permite um único retorno à
+fila. Toda falha definitiva gera rejeição sem retorno à fila. Comandos
+com falha repetidos preservam a rejeição. Confira o indicador do consumidor
+junto com o número de envios e a sequência de tentativas. O indicador do
+observador descreve apenas a entrega ao próprio observador.
 
-Restrinja os históricos de teste e os controles de falha a esta execução,
-desative-os por padrão e omita credenciais e corpos brutos dos diagnósticos.
-Em caso de timeout, falha ou encerramento, pare os consumidores, feche
-canais e conexões dentro de um prazo e remova apenas os recursos deste
-projeto, inclusive após inicialização parcial.
+Para cada rejeição, use o leitor dedicado de `payment.refunds.dead`.
+Confira a identidade e o corpo originais na rota de rejeição. Localize
+a entrada de `x-death` para `payment.refunds` e `rejected`, com contagem 1.
+Verifique nela a exchange e a chave de roteamento originais. Essa contagem
+mede os encaminhamentos por rejeição, mesmo após duas tentativas. Uma cópia
+em outro vínculo não comprova o recebimento na fila final. Uma fila clássica
+pode perder uma mensagem rejeitada se a exchange, o vínculo ou o destino
+estiver indisponível. A ausência de recebimento faz a verificação falhar.
+Não existe publicação alternativa.

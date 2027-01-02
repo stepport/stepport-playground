@@ -31,8 +31,11 @@ func (n *notifier) dispatch(id, trace string) {
 	})
 }
 
-// Close stops report jobs and subscriptions, prevents further dispatch and drains notifications.
+// Close stops workers, prevents further dispatch and drains notifications.
 func (s *Handler) Close() {
+	if s.refunds != nil {
+		s.refunds.stop()
+	}
 	s.StopStreams()
 	s.StopReports()
 	n := &s.notifications

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -54,12 +55,17 @@ func main() {
 }
 
 func newHandler() (*payments.Handler, error) {
+	s3, err := s3Config()
+	if err != nil {
+		return nil, err
+	}
 	cfg := payments.Config{
 		CustomerURL:               os.Getenv("CUSTOMER_URL"),
 		BankURL:                   os.Getenv("BANK_URL"),
 		NotificationURL:           os.Getenv("NOTIFICATION_URL"),
 		PostgresURL:               os.Getenv("PLAYGROUND_POSTGRES_URL"),
 		RabbitMQURL:               os.Getenv("PLAYGROUND_RABBITMQ_URL"),
+		RabbitMQTestToken:         os.Getenv("PLAYGROUND_RABBITMQ_TEST_TOKEN"),
 		RedisAddr:                 os.Getenv("PLAYGROUND_REDIS_ADDR"),
 		RedisRunID:                os.Getenv("PLAYGROUND_REDIS_RUN_ID"),
 		RedisWriterPassword:       os.Getenv("PLAYGROUND_REDIS_WRITER_PASSWORD"),
@@ -67,6 +73,7 @@ func newHandler() (*payments.Handler, error) {
 		ReportRedisRunID:          os.Getenv("PLAYGROUND_REPORT_REDIS_RUN_ID"),
 		ReportRedisWriterPassword: os.Getenv("PLAYGROUND_REPORT_REDIS_WRITER_PASSWORD"),
 		ReportRedisTTLSeconds:     os.Getenv("PLAYGROUND_REPORT_REDIS_TTL_SECONDS"),
+		S3:                        s3,
 		Token:                     os.Getenv("PLAYGROUND_TOKEN"),
 	}
 	if raw := os.Getenv("BANK_TIMEOUT"); raw != "" {
@@ -79,6 +86,43 @@ func newHandler() (*payments.Handler, error) {
 		cfg.BankTimeout = timeout
 	}
 	return payments.New(cfg)
+}
+
+// Even an empty setting opts in. Reject typos and credentials for other roles.
+func s3Config() (*payments.S3Config, error) {
+	var cfg payments.S3Config
+	enabled := false
+	for _, entry := range os.Environ() {
+		field, ok := strings.CutPrefix(entry, "PLAYGROUND_S3_")
+		if !ok {
+			continue
+		}
+		enabled = true
+		name, value, _ := strings.Cut(field, "=")
+		switch name {
+		case "ENDPOINT":
+			cfg.Endpoint = value
+		case "REGION":
+			cfg.Region = value
+		case "BUCKET":
+			cfg.Bucket = value
+		case "PREFIX":
+			cfg.Prefix = value
+		case "WRITER_SECRET":
+			cfg.WriterSecret = value
+		default:
+			return nil, errors.New("unsupported PLAYGROUND_S3_ setting")
+		}
+	}
+	if !enabled {
+		return nil, nil
+	}
+	for _, name := range []string{"AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3"} {
+		if _, set := os.LookupEnv(name); set {
+			return nil, errors.New("the local S3 profile forbids AWS endpoint overrides")
+		}
+	}
+	return &cfg, nil
 }
 
 func serve(ctx context.Context, server *http.Server) error {

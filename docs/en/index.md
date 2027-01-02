@@ -14,9 +14,15 @@ Run the [standalone checks](persistence.md#baseline) separately.
 The service has no dependency on StepPort.
 
 Run the [isolated RabbitMQ profile](rabbitmq-run.md#overview) for
-[authorization events](rabbitmq.md#authorization) and review the proposed
-[refund commands](rabbitmq.md#refund).
+[authorization events](rabbitmq.md#authorization) and
+[refund commands](rabbitmq.md#refund), including
+[redelivery and rejection](rabbitmq.md#failure).
 The [current HTTP checks](rabbitmq.md#baseline) run without a broker.
+
+Run the [isolated S3 checks](s3-run.md#overview) to submit a report over
+HTTP and read the [published object](s3.md#object) independently. The
+local simulation needs no AWS account. The default stack makes no S3 calls.
+See how to [verify the S3 revision](s3-run.md#compatibility) before pinning it.
 
 Try [live progress, exports, binary receipts and uploads](streams.md#overview).
 Check [validators, negotiation, pagination and reports](semantics.md#overview).

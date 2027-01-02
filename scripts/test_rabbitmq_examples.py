@@ -1,4 +1,4 @@
-"""Check the proposed message examples without a broker or a StepPort dependency."""
+"""Check the message examples without a broker or a StepPort dependency."""
 
 import json
 from pathlib import Path
@@ -12,7 +12,7 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "contracts" / "rabbitmq-example
 class RabbitMQExamples(unittest.TestCase):
     def setUp(self):
         self.data = json.loads(EXAMPLES.read_text(encoding="utf-8"))
-        self.assertEqual(self.data["status"], "proposed")
+        self.assertEqual(self.data["status"], "implemented")
         self.assertEqual(self.data["version"], 1)
         self.assertEqual(self.data["protocol"], "AMQP 0-9-1")
 
@@ -52,6 +52,21 @@ class RabbitMQExamples(unittest.TestCase):
                     "headers": {"schemaVersion": {"type": "int32", "value": version}},
                     "body": body,
                 })
+
+    def test_redelivery_records_one_transition_and_two_attempts(self):
+        refund = self.data["refund"]
+        record = self.data["redelivery"]
+        self.assertIs(type(record["effects"]), int)
+        for entry in record["attempts"]:
+            self.assertIs(type(entry["sequence"]), int)
+            self.assertIs(type(entry["redelivered"]), bool)
+        self.assertEqual(record, {
+            "commandId": refund["properties"]["messageId"], "effects": 1,
+            "attempts": [
+                {"sequence": 1, "redelivered": False, "result": "APPLIED", **refund["body"]},
+                {"sequence": 2, "redelivered": True, "result": "DUPLICATE", **refund["body"]},
+            ],
+        })
 
     def test_rejection_preserves_command_identity(self):
         original = self.data["unsupported"]

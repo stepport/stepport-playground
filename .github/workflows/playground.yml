@@ -34,8 +34,10 @@ jobs:
       - run: go build ./...
       - run: go test -race -coverprofile=coverage.out ./...
       - run: go tool cover -func=coverage.out
+      - name: Repeat the disabled report and startup configuration checks
+        run: go test -race -shuffle=on -count=5 -run '^TestS3(Configuration|DisabledReport)$' ./cmd/playground
       - name: Repeat report write, cancellation and shutdown checks under the race detector
-        run: go test -race -shuffle=on -count=5 -run '^TestRedisReport(WriteBoundary|SkipsUnsuccessfulJobs)$' ./internal/payments
+        run: go test -race -shuffle=on -count=5 -run '^Test(Redis|S3)Report(WriteBoundary|SkipsUnsuccessfulJobs)$' ./internal/payments
 
   smoke:
     name: Compose smoke test
@@ -110,3 +112,45 @@ jobs:
       - run: python3 -B scripts/rabbitmq.py
       - name: Repeat in fresh projects
         run: python3 -B scripts/rabbitmq.py
+
+  s3:
+    name: S3 report publication, permissions and isolation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+          cache: false
+      - name: Record the tested revision, tools and local fixture inputs
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          digest=$(sha256sum s3fixture/Dockerfile s3fixture/go.mod s3fixture/go.sum s3fixture/main.go s3fixture/store.go | sha256sum)
+          {
+            printf 'Revision %s\n' "$GITHUB_SHA"
+            printf '%s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            git --version
+            go version
+            python3 --version
+            docker version --format 'Docker client {{.Client.Version}}, engine {{.Server.Version}}'
+            docker compose version
+            head -n 1 s3fixture/Dockerfile
+            printf 'Fixture inputs SHA-256 %s\n' "${digest%% *}"
+          } | sed 's/^/    /' | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: test -z "$(gofmt -l s3fixture)"
+      - name: Verify the isolated fixture module
+        working-directory: s3fixture
+        run: |
+          go mod tidy -diff
+          go mod verify
+          go vet -tags=s3profile ./...
+          go test -race -cover ./...
+      - run: python3 -B -m unittest discover -s scripts -p 'test_s3*.py'
+      - run: python3 -B scripts/s3.py
+      - name: Repeat in fresh projects
+        run: python3 -B scripts/s3.py

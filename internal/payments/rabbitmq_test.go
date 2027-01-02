@@ -147,10 +147,11 @@ func TestFailedPublicationPreservesPayment(t *testing.T) {
 	api, calls := replayHandler(t, "AUTHORIZED")
 	password := strings.Repeat("ab", 32)
 	raw := "amqp://app:" + password + "@" + listener.Addr().String() + "/run-" + strings.Repeat("a", 32)
-	api.publish, err = newAuthorizationPublisher(raw)
+	u, err := rabbitAddress(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
+	api.publish = authorizationEvents(u)
 	var recorded bytes.Buffer
 	defer log.SetOutput(log.Writer())
 	log.SetOutput(&recorded)
