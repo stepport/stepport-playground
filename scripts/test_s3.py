@@ -96,7 +96,8 @@ class S3FixtureTest(unittest.TestCase):
 
     @patch("s3.subprocess.run")
     def test_probe_requires_success_and_redacts_diagnostics(self, run):
-        raw = "probe_test.go:55: Authorization: private /key?X-Amz-Signature=private\nreports_test.go:12: private"
+        raw = ("probe_test.go:55: Authorization: private /key?X-Amz-Signature=private\n"
+               "reports_test.go:12: private\nfaults_test.go:72: private X-Fixture-Report-Key: private")
         for failure in (subprocess.CompletedProcess([], 1, raw, raw), subprocess.CompletedProcess([], 0, "", ""),
                         subprocess.TimeoutExpired([], 1, stderr=raw)):
             run.side_effect = [failure]
@@ -105,7 +106,20 @@ class S3FixtureTest(unittest.TestCase):
             self.assertNotIn("private", str(caught.exception))
             if isinstance(failure, subprocess.CompletedProcess) and failure.returncode:
                 self.assertIn("reports_test.go:12", str(caught.exception))
-        run.side_effect = [subprocess.CompletedProcess([], 0, "--- PASS: TestProfile (0.00s)", "")]
+                self.assertIn("faults_test.go:72", str(caught.exception))
+                self.assertNotIn("X-Fixture-Report-Key", str(caught.exception))
+        passes = ["--- PASS: TestProfile (0.00s)"]
+        for project in ("A", "B"):
+            passes.append(f"    --- PASS: TestProfile/{project} (0.00s)")
+            passes.extend(f"        --- PASS: TestProfile/{project}/{case} (0.00s)" for case in s3.CONTROLS)
+        for invalid in (passes, passes[:1] + ["PASS"], passes[:-1] + ["PASS"],
+                        passes + passes[-1:] + ["PASS"], passes[:-1] + passes[2:3] + ["PASS"],
+                        passes + ["    --- SKIP: unexpected (0.00s)", "PASS"],
+                        passes + ["    --- FAIL: unexpected (0.00s)", "PASS"]):
+            run.side_effect = [subprocess.CompletedProcess([], 0, "\n".join(invalid), "")]
+            with self.assertRaises(RuntimeError):
+                s3.check_profile("probe", {})
+        run.side_effect = [subprocess.CompletedProcess([], 0, "\n".join(passes + ["PASS", ""]), "")]
         s3.check_profile("probe", {"A_PREFIX": "private"})
         self.assertEqual(run.call_args.kwargs["env"], {"A_PREFIX": "private"})
 
@@ -135,10 +149,12 @@ class S3FixtureTest(unittest.TestCase):
     @patch("builtins.print")
     @patch("s3.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", ""))
     def test_runner_checks_both_projects_and_removes_them(self, run, output):
-        with (patch("s3.startup_controls"), patch("s3.check_calls") as journals,
+        with (patch("s3.time.monotonic", side_effect=[5.0, 40.25]),
+              patch("s3.startup_controls"), patch("s3.check_calls") as journals,
               patch("s3.start", side_effect=[{"A_HTTP": "first"}, {"B_HTTP": "second"}]) as start,
               patch("s3.check_profile") as probe):
             s3.main()
+        self.assertIn("35.25s", output.call_args.args[0])
         self.assertEqual([c.args[2] for c in start.call_args_list], ["A", "B"])
         first, second = (c.args[0] for c in start.call_args_list)
         self.assertIsNot(first, second)
@@ -146,6 +162,28 @@ class S3FixtureTest(unittest.TestCase):
         self.assertEqual(journals.call_args_list, [call(first, "A", (1250, 9999, 2000)),
                                                   call(second, "B", (1250, 9999, 2000))])
         self.assertEqual(len({c.args[0][3] for c in run.call_args_list if "down" in c.args[0]}), 2)
+
+    @patch("builtins.print")
+    @patch("s3.subprocess.run")
+    def test_failed_fault_probe_removes_both_projects(self, run, output):
+        clean = subprocess.CompletedProcess([], 0, "", "")
+        failed = subprocess.CompletedProcess([], 1, "faults_test.go:81: private", "private")
+        run.side_effect = [clean, failed, *([clean] * 8)]
+        with (patch("s3.startup_controls"), patch("s3.start", side_effect=[{"A_HTTP": "private"}, {"B_HTTP": "private"}]) as start,
+              self.assertRaisesRegex(RuntimeError, r"faults_test.go:81$") as caught):
+            s3.main()
+        self.assertEqual(start.call_count, 2)
+        self.assertNotIn("private", str(caught.exception) + str(output.call_args_list))
+        teardown = [c.args[0] for c in run.call_args_list[2:]]
+        names = set()
+        for i in (0, 4):
+            down, *checks = teardown[i:i + 4]
+            self.assertEqual(down[-4:], ["down", "--volumes", "--rmi", "local"])
+            names.add(down[3])
+            self.assertEqual([c[1] for c in checks], ["container", "network", "volume"])
+            for command in checks:
+                self.assertIn("label=com.docker.compose.project=" + down[3], command)
+        self.assertEqual(len(names), 2)
 
     @patch("s3.subprocess.run", side_effect=KeyboardInterrupt)
     def test_restores_signal_handler(self, run):

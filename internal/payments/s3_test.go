@@ -85,9 +85,10 @@ func s3Handler(t *testing.T, transport s3RoundTrip) *Handler {
 }
 
 func TestS3ReportWriteBoundary(t *testing.T) {
-	for _, outcome := range []string{"confirmed", "conflict", "timeout", "shutdown"} {
+	for _, outcome := range []string{"confirmed", "conflict", "timeout", "shutdown", "close"} {
 		t.Run(outcome, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				stopping := outcome == "shutdown" || outcome == "close"
 				var id string
 				attempts := 0
 				ack := make(chan struct{})
@@ -109,7 +110,7 @@ func TestS3ReportWriteBoundary(t *testing.T) {
 					}
 					select {
 					case <-r.Context().Done():
-						if outcome == "shutdown" && r.Context().Err() != context.Canceled {
+						if stopping && r.Context().Err() != context.Canceled {
 							t.Error("shutdown did not cancel S3 request")
 						}
 					case <-ack:
@@ -139,9 +140,13 @@ func TestS3ReportWriteBoundary(t *testing.T) {
 				}
 				reportRequest(t, api, "PUT", path, 409)
 				switch outcome {
-				case "shutdown":
+				case "shutdown", "close":
 					start := time.Now()
-					api.StopReports()
+					if outcome == "shutdown" {
+						api.StopReports()
+					} else {
+						api.Close()
+					}
 					if time.Since(start) != 0 {
 						t.Fatal("shutdown waited for the S3 deadline")
 					}
@@ -153,7 +158,7 @@ func TestS3ReportWriteBoundary(t *testing.T) {
 					close(ack)
 				}
 				synctest.Wait()
-				if outcome != "shutdown" {
+				if !stopping {
 					for range 2 {
 						got := reportRequest(t, api, "GET", path, 200)
 						if got.ID != id {
@@ -177,6 +182,90 @@ func TestS3ReportWriteBoundary(t *testing.T) {
 	}
 }
 
+func TestS3OverlappingHolds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var firstID string
+		ack := make(chan struct{})
+		type write struct{ path, body string }
+		writes := make(chan write, 2)
+		api := s3Handler(t, func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error("could not read report")
+			}
+			select {
+			case writes <- write{r.URL.Path, string(body)}:
+			default:
+				t.Error("unexpected extra write")
+			}
+			if r.Header.Get("X-Amz-Meta-Report-Id") == firstID {
+				select {
+				case <-ack:
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+			}
+			return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+		})
+		defer api.Close()
+		api.payments.record(payment{ID: "one"})
+		api.payments.record(payment{ID: "two"})
+		first := reportRequest(t, api, "POST", "/reports?mode=hold", 202)
+		firstID = first.ID
+		api.payments.record(payment{ID: "three"})
+		second := reportRequest(t, api, "POST", "/reports?mode=hold", 202)
+		if first.ID == second.ID {
+			t.Fatal("overlapping jobs reused an ID")
+		}
+		time.Sleep(6*time.Second - time.Nanosecond)
+		for _, job := range []report{first, second} {
+			if reportRequest(t, api, "GET", "/reports/"+job.ID, 200) != job {
+				t.Fatal("hold changed before release")
+			}
+		}
+		if len(writes) != 0 {
+			t.Fatal("wrote a held report")
+		}
+		// Release both just before expiry, keeping the first PUT in flight
+		// while the second finishes. Each request context ends on return.
+		reportRequest(t, api, "PUT", "/reports/"+first.ID, 204)
+		synctest.Wait()
+		reportRequest(t, api, "PUT", "/reports/"+second.ID, 204)
+		synctest.Wait()
+		time.Sleep(time.Nanosecond)
+		checkReportJobs(t, api, 2, 1)
+		completed := func(id string, count int) {
+			t.Helper()
+			got := reportRequest(t, api, "GET", "/reports/"+id, 200)
+			if got.ID != id || got.Status != "COMPLETED" || got.Count == nil || *got.Count != count {
+				t.Fatal("lost a submission snapshot")
+			}
+		}
+		for range 2 {
+			if reportRequest(t, api, "GET", "/reports/"+first.ID, 200) != first {
+				t.Fatal("first write confirmed prematurely")
+			}
+			completed(second.ID, 3)
+		}
+		reportRequest(t, api, "PUT", "/reports/"+first.ID, 409)
+		close(ack)
+		synctest.Wait()
+		completed(first.ID, 2)
+		completed(second.ID, 3)
+		checkReportJobs(t, api, 2, 0)
+		want := func(id, count string) write {
+			return write{
+				path: "/playground-reports/" + localS3().Prefix + "reports/" + id + ".json",
+				body: `{"id":"` + id + `","status":"COMPLETED","count":` + count + "}",
+			}
+		}
+		if len(writes) != 2 || <-writes != want(first.ID, "2") || <-writes != want(second.ID, "3") {
+			t.Fatal("expected exactly one write per key with its own count")
+		}
+	})
+}
+
 func TestS3ReportSkipsUnsuccessfulJobs(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api := s3Handler(t, func(*http.Request) (*http.Response, error) {
@@ -189,6 +278,7 @@ func TestS3ReportSkipsUnsuccessfulJobs(t *testing.T) {
 		expired := reportRequest(t, api, "POST", "/reports?mode=hold", 202)
 		time.Sleep(6 * time.Second)
 		synctest.Wait()
+		reportRequest(t, api, "PUT", "/reports/"+expired.ID, 409)
 		checkReportJobs(t, api, 2, 0)
 		for _, job := range []report{failed, expired} {
 			result := reportRequest(t, api, "GET", "/reports/"+job.ID, 200)
@@ -196,6 +286,15 @@ func TestS3ReportSkipsUnsuccessfulJobs(t *testing.T) {
 				t.Fatal("expected a failed job without a count")
 			}
 		}
+		held := reportRequest(t, api, "POST", "/reports?mode=hold", 202)
+		synctest.Wait()
+		start := time.Now()
+		api.StopReports()
+		if time.Since(start) != 0 {
+			t.Fatal("shutdown waited for an unreleased job")
+		}
+		checkReportJobs(t, api, 0, 0)
+		reportRequest(t, api, "GET", "/reports/"+held.ID, 404)
 	})
 }
 

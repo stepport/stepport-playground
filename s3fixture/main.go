@@ -66,7 +66,10 @@ func newStore(getenv func(string) string) *store {
 		seen[secret] = true
 		secrets["report-"+role] = secret
 	}
-	return &store{prefix: prefix, secrets: secrets, objects: make(map[string]object)}
+	return &store{
+		prefix: prefix, secrets: secrets, objects: make(map[string]object),
+		reports: make(map[string]*reportEvidence),
+	}
 }
 
 // Replay the SDK signer over the received request, including the actual body
