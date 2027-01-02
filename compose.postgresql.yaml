@@ -7,7 +7,7 @@ services:
       WRITER_PASSWORD: ${PLAYGROUND_WRITER_PASSWORD:?Set a disposable hex writer password}
       READER_PASSWORD: ${PLAYGROUND_READER_PASSWORD:?Set a disposable reader password}
     tmpfs:
-      - /var/lib/postgresql/data
+      - /var/lib/postgresql
     healthcheck:
       # The initialization server only listens on a Unix socket.
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "payments"]

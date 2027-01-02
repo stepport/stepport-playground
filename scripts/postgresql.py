@@ -23,7 +23,7 @@ def run():
             ["docker", "compose", "-p", project, "-f", "compose.yaml",
              "-f", "compose.notifications.yaml", "-f", "compose.postgresql.yaml", *args],
             env=env, text=True, check=True, timeout=timeout, input=sql,
-            stdout=subprocess.PIPE if sql or args[0] == "port" else None,
+            stdout=subprocess.PIPE if args[0] in ("port", "exec") else None,
             stderr=subprocess.PIPE if sql else None,
         ).stdout
 
@@ -34,6 +34,11 @@ def run():
 
     try:
         compose("up", "--build", "--wait", "--wait-timeout", "90", timeout=300)
+        # An image upgrade can move the data directory outside the tmpfs mount.
+        directory = query("SHOW data_directory", "postgres")
+        storage = compose("exec", "-T", "postgres", "stat", "-f", "-c", "%T", directory)
+        if storage.strip() != "tmpfs":
+            raise ValueError("PostgreSQL data directory must be on tmpfs")
         urls = {name: "http://" + compose("port", name, "8080").strip()
                 for name in ("playground", "customer", "bank", "notification")}
         verify(urls, env["PLAYGROUND_TOKEN"], query)
