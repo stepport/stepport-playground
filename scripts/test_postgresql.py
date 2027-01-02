@@ -13,11 +13,24 @@ from test_smoke import event, journal
 
 
 class PostgreSQLTest(unittest.TestCase):
+    def test_rejects_a_data_directory_outside_tmpfs(self):
+        with patch("subprocess.run") as run:
+            run.side_effect = [Mock(), Mock(stdout="/custom/data\n"), Mock(stdout="ext4\n"), Mock()]
+            with self.assertRaisesRegex(ValueError, "tmpfs"):
+                postgresql.run()
+            self.assertEqual(run.call_args_list[1].kwargs["input"], "SHOW data_directory;\n")
+            self.assertEqual(run.call_args_list[2].args[0][-5:], ["stat", "-f", "-c", "%T", "/custom/data"])
+            self.assertEqual(run.call_args.args[0][-4:], ["down", "--volumes", "--rmi", "local"])
+
     def test_teardown_after_partial_start_or_failed_read(self):
         for failure in ("up", "exec"):
             with self.subTest(failure=failure), patch("subprocess.run") as run, \
                     patch("postgresql.verify", side_effect=lambda urls, token, query: query("SELECT 1")):
                 def execute(command, **options):
+                    if options.get("input") == "SHOW data_directory;\n":
+                        return subprocess.CompletedProcess(command, 0, "/custom/data\n")
+                    if "stat" in command:
+                        return subprocess.CompletedProcess(command, 0, "tmpfs\n")
                     if failure in command:
                         raise subprocess.TimeoutExpired(command, options["timeout"])
                     return subprocess.CompletedProcess(command, 0, "127.0.0.1:8080")
